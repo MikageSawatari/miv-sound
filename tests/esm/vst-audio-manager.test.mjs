@@ -194,13 +194,18 @@ test('the host MIDI presentation exposes held notes, event rows and the DAW beat
   const context = { MidiInputState, getMidiEventList };
   vm.runInNewContext(`this.Manager = class { ${source.slice(start, end)} };`, context);
   const manager = new context.Manager();
-  manager.getCurrentPipeline = () => [];
-  manager.applyNativeMidiInput({ midiGeneration: 1, midiPosition: 3, midiEvents: [] });
-  assert.equal(manager.getLiveMidiPresentation(), null,
-    'an audio-only host keeps the audio analyzers instead of switching to empty MIDI data');
+  const sampler = { constructor: { name: 'SoundFontPlayerPlugin' }, enabled: true };
+  const bypassedSection = { constructor: { name: 'SectionPlugin' }, enabled: false };
+  for (const pipeline of [[], [sampler], [bypassedSection, sampler]]) {
+    manager.getCurrentPipeline = () => pipeline;
+    manager.applyNativeMidiInput({ midiGeneration: 1, midiPosition: 3, midiEvents: [] });
+    assert.equal(manager.getLiveMidiPresentation(), null,
+      'empty MIDI telemetry keeps audio analyzers, including active and section-bypassed samplers');
+  }
   manager.hostTransport = { tempoBpm: 120, ppqPosition: 8, playing: true };
   manager.applyNativeMidiInput({ midiGeneration: 1, midiPosition: 4, midiEvents: [[3.9, 0x643c90]] });
   const playing = manager.getLiveMidiPresentation();
+  assert.equal(playing.hasMidi, true, 'received MIDI selects MIDI mode regardless of the pipeline');
   assert.equal(playing.live.channels[0].notes[0].pitch, 60);
   assert.equal(playing.eventRows[0].type, 'Note On');
   assert.equal(playing.eventRows[0].position, '3.900');

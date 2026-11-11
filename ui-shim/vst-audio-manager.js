@@ -1323,8 +1323,7 @@ export class AudioManager extends BrowserAudioManager {
 
   getLiveMidiPresentation() {
     const midi = this.nativeMidi;
-    if (!midi || !(this.nativeMidiSeen || this.getCurrentPipeline().some(plugin =>
-      plugin.constructor?.name === 'SoundFontPlayerPlugin' && plugin.enabled !== false))) return null;
+    if (!midi || !this.nativeMidiSeen) return null;
     midi.state.prune(midi.position);
     const beatAt = midi.anchors.length ? position => {
       const anchor = midi.anchors.findLast(item => item.position <= position) ?? midi.anchors[0];

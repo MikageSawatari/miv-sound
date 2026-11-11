@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
@@ -236,6 +237,66 @@ test('legacy SFZ Note Player references instantiate the current instrument under
     assert.equal(getSerializablePluginStateShort(plugin).nm, canonicalName);
   }
   assert.equal(manager.isPluginAvailable('SFZ'), false);
+});
+
+test('Add and search omit SoundFont Player while saved samplers and SoundFont Note Player remain available', async () => {
+  const { PluginListManager } = await assetModule('js/ui/plugin-list-manager.js');
+  const { SearchManager } = await assetModule('js/ui/plugin-list/search-manager.js');
+  const { PluginManager } = await assetModule('js/plugin-manager.js');
+  class ListElement extends Element {
+    constructor(tag) { super(tag); this.style = {}; }
+    get childNodes() { return this.children; }
+    querySelectorAll(selector) {
+      return flatten(this).slice(1).filter(node => selector.startsWith('.')
+        ? node.classList.contains(selector.slice(1)) : selector.startsWith('#')
+          ? node.id === selector.slice(1) : node.tagName === selector.toUpperCase());
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const previous = { window: globalThis.window, document: globalThis.document };
+  try {
+    globalThis.window = {};
+    globalThis.document = {
+      createElement: tag => new ListElement(tag),
+      createTextNode: text => Object.assign(new ListElement('text'), { textContent: text })
+    };
+    const manager = new PluginManager();
+    const { pluginDefinitions } = manager.parsePluginsDefinition(await assetText('plugins/plugins.txt'));
+    for (const name of ['SoundFont Player', 'SoundFont Note Player']) assert.ok(pluginDefinitions.has(name));
+    let samplerConstructions = 0;
+    manager.pluginClasses = {
+      'SoundFont Player': class SoundFontPlayerPlugin {
+        name = 'SoundFont Player'; enabled = true;
+        constructor() { samplerConstructions++; }
+        getParameters() { return { type: this.constructor.name, sf: 'a'.repeat(24) }; }
+      },
+      'SoundFont Note Player': class SFZNotePlayerPlugin {
+        name = 'SoundFont Note Player'; cleanup() {}
+      }
+    };
+    manager.effectCategories = { Others: { description: '', plugins: ['SoundFont Player', 'SoundFont Note Player'] } };
+    const pluginList = new ListElement('div');
+    const view = { pluginManager: manager, pluginList,
+      collapseManager: { collapsedCategories: {} },
+      createPluginItem(plugin) {
+        const item = new ListElement('div'); item.className = 'plugin-item';
+        item.appendChild(document.createTextNode(plugin.name)); return item;
+      }
+    };
+    PluginListManager.prototype.initPluginList.call(view);
+    assert.equal(samplerConstructions, 0, 'Add does not construct the MIDI-only sampler');
+    assert.deepEqual(pluginList.querySelectorAll('.plugin-item').map(item => item.childNodes[0].textContent),
+      ['SoundFont Note Player']);
+    const search = { pluginList, pluginListManager: view };
+    SearchManager.prototype.filterPlugins.call(search, 'SoundFont Player');
+    assert.equal(pluginList.querySelector('#effectCount').textContent, '0 effects found');
+    SearchManager.prototype.filterPlugins.call(search, 'SoundFont Note Player');
+    assert.equal(pluginList.querySelector('#effectCount').textContent, '1 effects found');
+    assert.equal(manager.isPluginAvailable('SoundFont Player'), true);
+    const restored = manager.createPlugin('SoundFont Player', { audioHostActive: false });
+    assert.equal(restored.constructor.name, 'SoundFontPlayerPlugin');
+    assert.equal(restored.getParameters().sf, 'a'.repeat(24));
+  } finally { Object.assign(globalThis, previous); }
 });
 
 async function spaceKeyFixture() {
@@ -1344,7 +1405,8 @@ test('bundled settings persist supported choices and restore rejected edits', as
 
 test('UI asset generation rejects moved fork anchors and missing, renamed or duplicate Effects locale keys', async () => {
   const repository = fileURLToPath(new URL('../../', import.meta.url));
-  const temporary = await mkdtemp(path.join(repository, '.ui-assets-contract-'));
+  const temporaryRoot = path.resolve(process.env.TMPDIR || tmpdir());
+  const temporary = await mkdtemp(path.join(temporaryRoot, 'miv-ui-assets-contract-'));
   const source = path.join(temporary, 'source'), output = path.join(temporary, 'output');
   const generator = path.join(repository, 'tools', 'build-ui-assets.mjs');
   let generation = 0;
@@ -1363,6 +1425,20 @@ test('UI asset generation rejects moved fork anchors and missing, renamed or dup
     }
     await generate();
     assert.equal(await readFile(path.join(output, '.stamp'), 'utf8'), 'mIV Sound WebView assets\n');
+    const presetFile = path.join(source, 'presets', 'utils', 'bgm.effetune_preset');
+    const originalPreset = await readFile(presetFile, 'utf8');
+    for (const plugin of [{ name: 'SoundFont Player', parameters: {} },
+      { name: 'Sampler', parameters: { type: 'SoundFontPlayerPlugin' } }]) {
+      const preset = JSON.parse(originalPreset);
+      preset.pipeline.push(plugin);
+      await writeFile(presetFile, JSON.stringify(preset));
+      await generate();
+      assert.doesNotMatch(await readFile(path.join(output, 'presets', 'presets.txt'), 'utf8'), /^utils\/bgm\s*:/m);
+      await assert.rejects(readFile(path.join(output, 'presets', 'utils', 'bgm.effetune_preset')), { code: 'ENOENT' });
+      assert.equal(await readFile(path.join(output, 'presets', 'others', 'karaoke.effetune_preset'), 'utf8'),
+        await readFile(path.join(source, 'presets', 'others', 'karaoke.effetune_preset'), 'utf8'));
+    }
+    await writeFile(presetFile, originalPreset);
     // Exercise both a locale with additions and one using English fallbacks.
     for (const locale of ['en', 'fr']) {
       const localePath = path.join(source, 'js', 'locales', `${locale}.json5`);
@@ -1392,7 +1468,8 @@ test('UI asset generation rejects moved fork anchors and missing, renamed or dup
       ['js/electron/configIntegration.js', "${config.startupView === 'visualizer' ? '' : 'disabled'}"],
       ['js/electron/configIntegration.js', "visualizerStartupExpanded.disabled = startupView !== 'visualizer';"],
       ['js/visualizer/visualizer-view.js', '    lyrics() {'],
-      ['js/visualizer/visualizer-editor.js', 'byLabel(ITEM_TYPES.map(type =>']
+      ['js/visualizer/visualizer-editor.js', 'byLabel(ITEM_TYPES.map(type =>'],
+      ['js/ui/plugin-list-manager.js', '        for (const [category, {description, plugins}] of Object.entries(this.pluginManager.effectCategories)) {']
     ]) {
       const file = path.join(source, relative);
       const original = await readFile(file, 'utf8');
@@ -1404,7 +1481,7 @@ test('UI asset generation rejects moved fork anchors and missing, renamed or dup
       await writeFile(file, original);
     }
   } finally {
-    assert.equal(path.dirname(temporary), path.resolve(repository));
+    assert.equal(path.dirname(temporary), temporaryRoot);
     await rm(temporary, { recursive: true, force: true });
   }
 });

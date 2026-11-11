@@ -1,6 +1,7 @@
 import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -81,9 +82,12 @@ async function readText(file) {
 
 const source = path.resolve(argument('--source') || path.join(projectRoot, 'external', 'effetune'));
 const output = path.resolve(argument('--out') || path.join(projectRoot, 'build', 'webview-assets'));
-const outputRelative = path.relative(projectRoot, output);
-if (!outputRelative || outputRelative.startsWith('..') || path.isAbsolute(outputRelative)) {
-  throw new Error(`Refusing to replace an asset directory outside the project: ${output}`);
+const temporaryRoot = path.resolve(process.env.TMPDIR || tmpdir());
+if (output === projectRoot || output === temporaryRoot || ![projectRoot, temporaryRoot].some(root => {
+  const relative = path.relative(root, output);
+  return relative && !relative.startsWith('..') && !path.isAbsolute(relative);
+})) {
+  throw new Error(`Refusing to replace an asset directory outside the project or temporary directory: ${output}`);
 }
 const sourceRelative = path.relative(source, output);
 const outputToSource = path.relative(output, source);
@@ -102,6 +106,26 @@ await mkdir(output, { recursive: true });
 for (const entry of ['js', 'plugins', 'presets', 'images', 'css']) {
   await cp(path.join(source, entry), path.join(output, entry), { recursive: true });
 }
+// MIDI-only samplers remain loadable from saved states, but are not offered by
+// mIV's audio-only host. Omit whole system presets that require this sampler.
+const presetsDirectory = path.join(output, 'presets');
+const systemPresetListPath = path.join(presetsDirectory, 'presets.txt');
+let systemPresetList = await readText(systemPresetListPath);
+if (systemPresetList.split('[presets]\n').length !== 2) {
+  throw new Error('Unable to locate the system preset definitions');
+}
+for (const file of await readdir(presetsDirectory, { recursive: true })) {
+  if (!file.endsWith('.effetune_preset')) continue;
+  const preset = JSON.parse(await readText(path.join(presetsDirectory, file)));
+  if (!Array.isArray(preset.pipeline)) throw new Error(`Unexpected system preset format: ${file}`);
+  if (!preset.pipeline.some(plugin => [plugin.name, plugin.type, plugin.parameters?.type]
+    .some(value => value === 'SoundFont Player' || value === 'SoundFontPlayerPlugin'))) continue;
+  const presetName = file.replaceAll('\\', '/').slice(0, -'.effetune_preset'.length);
+  const escapedName = presetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  systemPresetList = replaceOnce(systemPresetList, new RegExp(`^${escapedName}\\s*:[^\\n]*\\n`, 'm'), '');
+  await rm(path.join(presetsDirectory, file));
+}
+await writeFile(systemPresetListPath, systemPresetList, 'utf8');
 // Replace every bundled upstream app icon; keep functional diagrams intact.
 const brandingImages = (await readdir(path.join(projectRoot, 'branding')))
   .filter(entry => /\.(png|ico)$/.test(entry));
@@ -695,6 +719,14 @@ ${pluginManagerClass}`)
   .replace(pluginAvailability, `${pluginAvailability}        name = resolvePluginName(name);\n`)
   .replace(pluginLookup, '        const PluginClass = this.pluginClasses[resolvePluginName(name)];');
 await writeFile(pluginManagerPath, pluginManager, 'utf8');
+
+const pluginListManagerPath = path.join(output, 'js', 'ui', 'plugin-list-manager.js');
+let pluginListManager = await readText(pluginListManagerPath);
+pluginListManager = replaceOnce(pluginListManager,
+  '        for (const [category, {description, plugins}] of Object.entries(this.pluginManager.effectCategories)) {',
+  `        for (const [category, {description, plugins: availablePlugins}] of Object.entries(this.pluginManager.effectCategories)) {
+            const plugins = availablePlugins.filter(name => name !== 'SoundFont Player');`);
+await writeFile(pluginListManagerPath, pluginListManager, 'utf8');
 
 const historyPath = path.join(output, 'js', 'ui', 'pipeline', 'history-manager.js');
 let history = await readText(historyPath);

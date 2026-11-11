@@ -57,6 +57,24 @@ const clipboard = await readFile(
 const history = await readFile(
   path.join(assets, 'js', 'ui', 'pipeline', 'history-manager.js'), 'utf8');
 const pluginList = await readFile(path.join(assets, 'plugins', 'plugins.txt'), 'utf8');
+const pluginListManager = await readFile(path.join(assets, 'js', 'ui', 'plugin-list-manager.js'), 'utf8');
+const soundFontPlayer = await readFile(path.join(assets, 'plugins', 'others', 'soundfont_player.js'), 'utf8');
+if (!pluginListManager.includes("const plugins = availablePlugins.filter(name => name !== 'SoundFont Player');") ||
+    !pluginList.includes('others/soundfont_player: SoundFont Player | Others | SoundFontPlayerPlugin | css') ||
+    !pluginList.includes('others/sfz_note_player: SoundFont Note Player | Others | SFZNotePlayerPlugin | css') ||
+    !soundFontPlayer.includes('class SoundFontPlayerPlugin extends SFZInstrumentPlugin') ||
+    !audioAdapter.includes('if (!midi || !this.nativeMidiSeen) return null;')) {
+  throw new Error('Hide the MIDI-only sampler from Add while retaining saved-state loading and audio-only visualization');
+}
+for (const file of await readdir(path.join(assets, 'presets'), { recursive: true })) {
+  if (!file.endsWith('.effetune_preset')) continue;
+  const preset = JSON.parse(await readFile(path.join(assets, 'presets', file), 'utf8'));
+  if (!Array.isArray(preset.pipeline) || preset.pipeline.some(plugin =>
+    [plugin.name, plugin.type, plugin.parameters?.type].some(value =>
+      value === 'SoundFont Player' || value === 'SoundFontPlayerPlugin'))) {
+    throw new Error(`System presets must not offer the MIDI-only sampler: ${file}`);
+  }
+}
 const vinylSimulator = await readFile(
   path.join(assets, 'plugins', 'lofi', 'vinyl_simulator.js'), 'utf8');
 const pluginBase = await readFile(path.join(assets, 'plugins', 'plugin-base.js'), 'utf8');

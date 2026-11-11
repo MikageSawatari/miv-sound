@@ -14,6 +14,9 @@ Open **Settings → About → Source code** to visit the mIV Sound repository.
 This version has its own product name, VST3 class IDs and musical-note icons.
 Its factory registers exactly one audio-effect class, using the existing mIV
 Sound ID. The upstream Instrument class is not registered in this fork.
+SoundFont Player is hidden from the add-effect list and system presets because
+mImageViewer supplies no MIDI; saved pipelines still load it, and SoundFont Note
+Player remains available.
 Settings, presets, SFZ references and WebView2 data live under the absolute
 `MIV_SOUND_DATA_DIR` supplied by mImageViewer (`plugin/` and `webview/`). A missing,
 empty or relative value fails initialization. On Windows, a defined
