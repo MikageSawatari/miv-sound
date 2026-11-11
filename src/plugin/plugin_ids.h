@@ -14,6 +14,7 @@ inline const Steinberg::FUID kProcessorId(0x8A41B5DC, 0x7E734D04, 0xB8DB87F7,
 inline const Steinberg::FUID kProcessorId(0x1ED3877F, 0xD2CE46D6, 0x896338DD,
                                          0xBBE03E72);
 #endif
+inline const Steinberg::FUID kInstrumentId(0x1A75A128, 0xA8554E32, 0xB076E6B2, 0x47120F66);
 inline constexpr Steinberg::Vst::ParamID kBypassParameterId = 0;
 inline constexpr Steinberg::Vst::ParamID kFirstAutomationParameterId = 0x00010000u;
 inline constexpr Steinberg::Vst::ParamID kLastAutomationParameterId =

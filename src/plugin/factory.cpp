@@ -28,4 +28,6 @@ DEF_CLASS2(INLINE_UID_FROM_FUID(effetune::vst::plugin::kProcessorId),
            EFFETUNE_PLUGIN_VERSION_STR, kVstVersionString,
            effetune::vst::plugin::EffeTuneProcessor::createInstance)
 
+// mIV Sound ships only its audio-effect class; instrument paths stay internal.
+
 END_FACTORY

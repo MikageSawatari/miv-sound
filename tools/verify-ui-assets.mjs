@@ -84,6 +84,7 @@ if (!backupArchive.includes("new URL('../vendor/jszip-3.10.2.min.js', import.met
 const requiredFiles = [
   'vst-bootstrap.js',
   'vst-audio-manager.js',
+  'vst-space-key.js',
   'css/effetune.css',
   'css/effetune-theme.css',
   'css/effetune-library.css',
@@ -100,6 +101,9 @@ const requiredFiles = [
   'plugins/plugins.txt',
   'plugins/lofi/vinyl_simulator.css',
   'plugins/lofi/vinyl_simulator.js',
+  'plugins/sfz-instrument.js',
+  'plugins/others/soundfont_player.js',
+  'js/sf2/source.js',
   'presets/presets.txt',
   'features/measurement/dataStorage.js',
   'features/measurement/measurement-model.js',
@@ -188,6 +192,11 @@ const productBrandingSources = [
   ['preset integration', presetIntegration],
   ['pipeline AI dialog', pipelineAiDialog]
 ];
+for (const relative of ['js/update-notification.js', 'js/ui/pipeline/wasm-execution-notice.js']) {
+  const source = await readFile(path.join(assets, relative), 'utf8');
+  if (!source.includes('mIV Sound')) throw new Error(`Missing mIV branding: ${relative}`);
+  productBrandingSources.push([relative, source]);
+}
 const localesPath = path.join(assets, 'js', 'locales');
 for (const localeFile of await readdir(localesPath)) {
   if (!localeFile.endsWith('.json5')) continue;
@@ -224,6 +233,10 @@ if (!bootstrap.includes('const needsHomeKeyForEditing = target => {') ||
 }
 if (!app.includes("../vst-audio-manager.js")) {
   throw new Error('The application module was not redirected to the VST audio adapter');
+}
+if (!app.includes("import { installVstSpaceKeyHandler } from '../vst-space-key.js';") ||
+    !app.includes('installVstSpaceKeyHandler();') || app.includes('installSpaceKeyGuard();')) {
+  throw new Error('The application must route unused Space through the VST host bridge');
 }
 if (!startup.includes("import('./app.js')")) {
   throw new Error('The startup module no longer loads the application entry');
@@ -285,7 +298,9 @@ if (!app.includes("if (startupView === 'visualizer')") ||
     !app.includes("config.startupView === 'last'") ||
     !app.includes("config.lastStartupView === 'effects'") ||
     !uiManager.includes('void saveConfig(true, { lastStartupView: view });') ||
-    !app.includes('await this.uiManager?.showVisualizerView?.();') ||
+    !app.includes('await this.uiManager?.showVisualizerView?.()') ||
+    !app.includes('this.startupConfig.visualizerStartupExpanded === true') ||
+    !app.includes('this.uiManager.visualizerView.setExpanded(true)') ||
     app.includes('applyInitialStartupViewClass(config, windowRef)') ||
     app.includes('this.uiManager?.showLibraryView?.(') ||
     uiManager.includes('this.toggleLibraryView();') ||
@@ -377,6 +392,8 @@ if (!bootstrap.includes('.config-dialog .device-section { display: none !importa
 const configIntegration = await readFile(path.join(assets, 'js', 'electron', 'configIntegration.js'), 'utf8');
 if (!configIntegration.includes("const categories = ['general', 'startup', 'display', 'controllers'];") ||
     !configIntegration.includes('id="startup-view-last"') ||
+    !configIntegration.includes("${['last', 'visualizer'].includes(config.startupView) ? '' : 'disabled'}") ||
+    !configIntegration.includes("visualizerStartupExpanded.disabled = !['last', 'visualizer'].includes(startupView);") ||
     configIntegration.includes('id="startup-view-browser"') ||
     configIntegration.includes('id="browser-user-agent"') ||
     !configIntegration.includes('${Object.keys(categoryPanels).map(category => `') ||
@@ -466,8 +483,8 @@ if (visualizerView.includes('ui/audio-player/') || visualizerView.includes('this
     !visualizerView.includes('this.uiManager.audioManager.getHostPlayback(now)') ||
     !visualizerView.includes('time: 0, playing: false, speed: 1, source: null, stamp: now / 1000') ||
     !visualizerView.includes('trackIndex: 0, external: false') ||
-    !visualizerEditor.includes("byLabel(ITEM_TYPES.filter(type => type !== 'video').map(type =>")) {
-  throw new Error('Visualizer must expose host Counter, omit Video and avoid project transport');
+    !visualizerEditor.includes("byLabel(ITEM_TYPES.filter(type => !['video', 'playback-control', 'seek-bar', 'track-info'].includes(type)).map(type =>")) {
+  throw new Error('Visualizer must expose host Lyrics/Counter, omit player items and avoid project transport');
 }
 if (!visualizerView.includes('return this.uiManager.audioManager.getHostLyrics();') ||
     !audioAdapter.includes('getHostPlayback(now = performance.now())') ||
@@ -494,6 +511,21 @@ for (const aspect of ['16:9', '21:9', '4:3', '1:1', '9:16']) {
   if (JSON.stringify(bundled) !== JSON.stringify(expected)) {
     throw new Error(`Visualizer system presets must retain host Lyrics and Counter Gallery: ${file}`);
   }
+}
+if (uiManager.includes('initializeNetworkMusic') || uiManager.includes('network-music/')) {
+  throw new Error('Excluded network music initialization remains reachable');
+}
+const midiManager = await readFile(path.join(assets, 'js', 'midi', 'midi-controller-manager.js'), 'utf8');
+if (midiManager.includes('android/') || !midiManager.includes('this.navigator.requestMIDIAccess({ sysex })')) {
+  throw new Error('Controller access must retain Web MIDI without the Android integration');
+}
+const itemBuilder = await readFile(path.join(assets, 'js', 'ui', 'pipeline', 'pipeline-item-builder.js'), 'utf8');
+const sectionHandler = await readFile(path.join(assets, 'js', 'ui', 'pipeline', 'pipeline-section-handler.js'), 'utf8');
+if (!itemBuilder.includes('this.audioManager.persistPluginUIState();') ||
+    !sectionHandler.includes('this.pipelineCore.itemBuilder.saveUIState();') ||
+    !audioAdapter.includes('_uiCollapsed: (logical?._uiCollapsed ?? plugin.parameters?._uiCollapsed) === true') ||
+    !audioAdapter.includes('_uiLocked: (logical?._uiLocked ?? plugin.parameters?._uiLocked) === true')) {
+  throw new Error('Effect UI state must be published to the native logical pipeline');
 }
 if (pipelineManager.includes("from './pipeline/file-processor.js'") ||
     pipelineManager.includes('new FileProcessor(') ||
@@ -931,15 +963,21 @@ for (const excluded of [
   'js/vendor/jszip-3.10.1.min.js',
   'css/effetune-mobile.css',
   'css/pipeline-analyzer.css',
+  'css/effetune-network-music.css',
   'js/vendor/jsmediatags-3.9.5.min.js',
   'js/vendor/music-metadata-browser.mjs',
   'js/ui/double-blind-test/double-blind-test.js',
   'js/browser',
+  'js/network-music',
+  'js/android/midi.js',
   'js/pipeline-analyzer',
   'js/library/library-manager-v2.js',
   'js/ui/library',
   'js/ui/audio-player',
   'js/ui/audio-player.js',
+  'js/audio/dsd',
+  'js/audio/midi-offline.js',
+  'js/midi/score-file.js',
   'js/ui/pipeline/file-processor.js',
   'js/audio/offline-processor.js'
 ]) {

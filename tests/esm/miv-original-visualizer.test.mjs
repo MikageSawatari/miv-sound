@@ -31,7 +31,7 @@ for (const aspect of ASPECTS) {
 
     const upstream = JSON.parse(await readFile(new URL(
       `../../external/effetune/presets/visualizer/${ASPECT_FILES[aspect]}`, import.meta.url), 'utf8'));
-    const harmony = upstream['Harmony Lab'], now = upstream['Now Playing'];
+    const harmony = normalizeLayout(upstream['Harmony Lab']), now = normalizeLayout(upstream['Now Playing']);
     assert.deepEqual(layout.background, harmony.background);
     for (const type of ['notes', 'spectrum']) {
       const item = layout.items.find(i => i.type === type);

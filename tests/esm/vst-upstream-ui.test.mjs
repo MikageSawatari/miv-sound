@@ -215,6 +215,125 @@ test('hidden-at-construction VST restores draw permission with the real controll
   });
 });
 
+test('legacy SFZ Note Player references instantiate the current instrument under its stable type', async () => {
+  const { PluginManager } = await assetModule('js/plugin-manager.js');
+  const { getSerializablePluginStateShort } = await assetModule('js/utils/serialization-utils.js');
+  const manager = new PluginManager();
+  const { pluginDefinitions } = manager.parsePluginsDefinition(await assetText('plugins/plugins.txt'));
+  const canonicalName = 'SoundFont Note Player';
+  const type = pluginDefinitions.get(canonicalName)?.className;
+  assert.equal(type, 'SFZNotePlayerPlugin');
+  assert.equal(pluginDefinitions.has('SFZ Note Player'), false);
+  manager.pluginClasses[canonicalName] = class SFZNotePlayerPlugin {
+    name = canonicalName;
+    enabled = true;
+    getParameters() { return { type: this.constructor.name, enabled: this.enabled }; }
+  };
+  for (const reference of ['SFZ Note Player', type, canonicalName]) {
+    assert.equal(manager.isPluginAvailable(reference), true);
+    const plugin = manager.createPlugin(reference, { audioHostActive: false });
+    assert.equal(plugin.constructor.name, type);
+    assert.equal(getSerializablePluginStateShort(plugin).nm, canonicalName);
+  }
+  assert.equal(manager.isPluginAvailable('SFZ'), false);
+});
+
+async function spaceKeyFixture() {
+  const app = await assetText('js/app.js');
+  const match = app.match(/import \{ (install(?:VstSpaceKeyHandler|SpaceKeyGuard)) \} from '([^']+)'/);
+  assert.ok(match, 'The application must install its Space key handler');
+  const module = await import(new URL(match[2], pathToFileURL(path.join(assets, 'js/app.js'))));
+  const listeners = [];
+  const calls = [];
+  const windowRef = {
+    addEventListener(type, handler, capture = false) { listeners.push({ type, handler, capture }); },
+    async vst_forwardHostSpace(down, shift) { calls.push({ down, shift }); return true; }
+  };
+  module[match[1]](windowRef);
+  const dispatch = (type, options = {}, consume) => {
+    const event = { type, key: ' ', target: { tagName: 'BODY' }, isTrusted: true,
+      defaultPrevented: false, cancelBubble: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.cancelBubble = true; }, ...options };
+    for (const listener of listeners.filter(value => value.type === type && value.capture)) {
+      listener.handler(event);
+    }
+    consume?.(event);
+    if (!event.cancelBubble) {
+      for (const listener of listeners.filter(value => value.type === type && !value.capture)) {
+        listener.handler(event);
+      }
+    }
+    return event;
+  };
+  return { calls, dispatch };
+}
+
+test('unused Space reaches the host once per press while its page-scroll default stays cancelled', async () => {
+  for (const target of [{ tagName: 'BODY' }, { tagName: 'DIV' }, { tagName: 'INPUT', type: 'range' }]) {
+    const { calls, dispatch } = await spaceKeyFixture();
+    assert.equal(dispatch('keydown', { target }).defaultPrevented, true);
+    assert.equal(dispatch('keydown', { target, repeat: true }).defaultPrevented, true);
+    dispatch('keyup', { target });
+    assert.deepEqual(calls, [{ down: true, shift: false }, { down: false, shift: false }]);
+    dispatch('keydown', { target });
+    dispatch('keyup', { target });
+    assert.equal(calls.length, 4, 'a second press can stop playback again');
+  }
+});
+
+test('Space remains available to text entry, focused controls and application handlers', async () => {
+  const { calls, dispatch } = await spaceKeyFixture();
+  for (const target of [
+    { tagName: 'INPUT', type: 'text' }, { tagName: 'INPUT', type: 'checkbox' },
+    { tagName: 'INPUT', type: 'radio' }, { tagName: 'TEXTAREA' }, { tagName: 'SELECT' },
+    { tagName: 'BUTTON' }, { tagName: 'SUMMARY' }, { tagName: 'DIV', isContentEditable: true }
+  ]) {
+    assert.equal(dispatch('keydown', { target }).defaultPrevented, false);
+    dispatch('keyup', { target });
+  }
+  dispatch('keydown', {}, event => event.preventDefault());
+  dispatch('keyup');
+  dispatch('keydown', {}, event => { event.preventDefault(); event.stopPropagation(); });
+  dispatch('keyup');
+  assert.deepEqual(calls, []);
+});
+
+test('the upstream Visualizer keeps Space for its hand tool without toggling host playback', async () => {
+  const { VisualizerEditor } = await assetModule('js/visualizer/visualizer-editor.js');
+  const { calls, dispatch } = await spaceKeyFixture();
+  const stage = { tagName: 'DIV' };
+  let handTool = false;
+  const editor = { open: true, view: { stage }, setHandTool(value) { handTool = value; } };
+  const event = dispatch('keydown', { target: stage }, value =>
+    VisualizerEditor.prototype.onStageKeyDown.call(editor, value));
+  assert.equal(handTool, true);
+  assert.equal(event.defaultPrevented, true);
+  dispatch('keyup', { target: stage });
+  assert.deepEqual(calls, []);
+});
+
+test('Space forwarding preserves Shift, ignores composition and modified shortcuts, and balances focus changes', async () => {
+  const { calls, dispatch } = await spaceKeyFixture();
+  for (const options of [{ ctrlKey: true }, { altKey: true }, { metaKey: true },
+    { isComposing: true }, { keyCode: 229 }, { key: 'Enter' }]) {
+    assert.equal(dispatch('keydown', options).defaultPrevented, false);
+    dispatch('keyup', options);
+  }
+  dispatch('keydown', { isTrusted: false });
+  dispatch('keyup', { isTrusted: false });
+  dispatch('keydown', { repeat: true });
+  dispatch('keyup');
+  assert.deepEqual(calls, []);
+  assert.equal(dispatch('keydown', { key: 'Spacebar', shiftKey: true }).defaultPrevented, true);
+  dispatch('keyup', { target: { tagName: 'INPUT', type: 'text' }, ctrlKey: true, shiftKey: true });
+  assert.deepEqual(calls, [{ down: true, shift: true }, { down: false, shift: true }]);
+  dispatch('keydown');
+  dispatch('blur');
+  dispatch('keyup');
+  assert.deepEqual(calls.slice(2), [{ down: true, shift: false }, { down: false, shift: false }]);
+});
+
 test('shared history snapshots and restoration retain native logical plugin IDs', async () => {
   const { HistoryManager } = await assetModule('js/ui/pipeline/history-manager.js');
   const previousWindow = globalThis.window;
@@ -311,7 +430,73 @@ test('default pipeline keeps Volume at unity and Level Meter, while saved gains 
   }
 });
 
+test('effect panel gestures save native state and retain lock/collapse across A/B copies and undo', async () => {
+  const { PipelineItemBuilder } = await assetModule('js/ui/pipeline/pipeline-item-builder.js');
+  const { PipelineSectionHandler } = await assetModule('js/ui/pipeline/pipeline-section-handler.js');
+  const { HistoryManager } = await assetModule('js/ui/pipeline/history-manager.js');
+  const { AudioManager } = await assetModule('js/audio-manager.js');
+  const { getSerializablePluginStateShort } = await assetModule('js/utils/serialization-utils.js');
+  const previous = { window: globalThis.window, document: globalThis.document };
+  Object.assign(globalThis, { window: {}, document: { querySelector: () => null } });
+  try {
+    const pluginManager = { nextPluginId: 1, createPlugin(name) {
+      return { id: this.nextPluginId++, name, enabled: true, value: 2,
+        getParameters() { return { value: this.value }; },
+        setEnabled(value) { this.enabled = value; },
+        setParameters(parameters) { this.value = parameters.value; } };
+    } };
+    const published = [], restored = [];
+    const audioManager = { pipelineA: [pluginManager.createPlugin('Gain')], pipelineB: [], currentPipeline: 'A', workletNode: {},
+      getCurrentPipeline() { return this.currentPipeline === 'B' ? this.pipelineB : this.pipelineA; },
+      dispatchEvent() {}, setMasterBypass() {}, _configureWasmAssetTargetResolver() {},
+      persistPluginUIState() { published.push(this.getCurrentPipeline().map(getSerializablePluginStateShort)); },
+      synchronizeHistoryState() { restored.push(this.getCurrentPipeline().map(getSerializablePluginStateShort)); }
+    };
+    const pipelineManager = { audioManager, pluginManager, expandedPlugins: new Set(), core: {
+      getSerializablePluginState: getSerializablePluginStateShort,
+      updatePipelineUI() {}, updateAllPluginDisplayState() {}, updateURL() {}
+    } };
+    audioManager.pipelineManager = pipelineManager;
+    const history = pipelineManager.historyManager = new HistoryManager(pipelineManager);
+    const builder = Object.create(PipelineItemBuilder.prototype);
+    Object.assign(builder, { audioManager, pipelineCore: { ...pipelineManager.core, pipelineManager } });
+    history.saveState();
+    const plugin = audioManager.pipelineA[0];
+    plugin._uiLocked = true;
+    plugin._uiCollapsed = true;
+    builder.saveUIState();
+    assert.equal(published[0][0]._uiLocked, true);
+    assert.equal(published[0][0]._uiCollapsed, true);
+    audioManager.pipelineB = AudioManager.prototype._copyPipeline.call(audioManager, audioManager.pipelineA);
+    assert.equal(audioManager.pipelineB[0]._uiLocked, true);
+    assert.equal(audioManager.pipelineB[0]._uiCollapsed, true);
+    history.undo();
+    assert.equal(audioManager.pipelineA[0]._uiLocked, false);
+    assert.equal(audioManager.pipelineA[0]._uiCollapsed, false);
+    history.redo();
+    assert.equal(audioManager.pipelineA[0]._uiLocked, true);
+    assert.equal(audioManager.pipelineA[0]._uiCollapsed, true);
+    assert.equal(restored.length, 2, 'undo and redo both publish through native history synchronization');
+    const section = Object.assign(Object.create(PipelineSectionHandler.prototype), {
+      audioManager, pipelineCore: { itemBuilder: builder },
+      findSectionRange: () => ({ startIndex: 0, endIndex: audioManager.pipelineA.length }),
+      updateAllTooltips() {}
+    });
+    audioManager.pipeline = audioManager.pipelineA;
+    for (const expand of [false, true]) {
+      section.expandCollapseSection(audioManager.pipeline[0], expand);
+      assert.equal(audioManager.pipeline[0]._uiCollapsed, !expand);
+      assert.equal(published.at(-1)[0]._uiCollapsed === true, !expand,
+        'section menu expansion publishes the same native state as individual panels');
+    }
+    assert.equal(published.length, 3);
+  } finally { Object.assign(globalThis, previous); }
+});
+
 test('bundled controller module graph exposes VST app choices and steps presets', async () => {
+  const { MidiControllerManager } = await assetModule('js/midi/midi-controller-manager.js');
+  assert.equal(MidiControllerManager.prototype.isSupported.call({ navigator: { requestMIDIAccess() {} } }), true);
+  assert.equal(MidiControllerManager.prototype.isSupported.call({ navigator: {} }), false);
   const { APP_TARGETS, getAppTarget } = await assetModule('js/midi/app-targets.js');
   const { MidiMappingDialog } = await assetModule('js/midi/midi-mapping-dialog.js');
   const dialog = new MidiMappingDialog({ manager: {}, windowRef: {
@@ -350,7 +535,7 @@ test('bundled Visualizer module graph retains viewport menu clamping', async () 
   } finally { globalThis.window = previousWindow; }
 });
 
-test('Visualizer add-item choices include host Lyrics and Counter and omit Video while retaining its saved type', async () => {
+test('Visualizer add-item choices include host Lyrics and Counter and omit player controls while retaining saved types', async () => {
   const { VisualizerEditor } = await assetModule('js/visualizer/visualizer-editor.js');
   const { ITEM_TYPES, createDefaultLayout } = await assetModule('js/visualizer/visualizer-model.js');
   const previousDocument = globalThis.document;
@@ -380,7 +565,9 @@ test('Visualizer add-item choices include host Lyrics and Counter and omit Video
     assert.ok(ITEM_TYPES.includes('counter'));
     assert.ok(choices.includes('lyrics'));
     assert.ok(choices.includes('counter'));
-    assert.deepEqual(choices.toSorted(), ITEM_TYPES.filter(type => type !== 'video').toSorted());
+    const excluded = ['video', 'playback-control', 'seek-bar', 'track-info'];
+    for (const type of excluded) assert.ok(ITEM_TYPES.includes(type));
+    assert.deepEqual(choices.toSorted(), ITEM_TYPES.filter(type => !excluded.includes(type)).toSorted());
   } finally { globalThis.document = previousDocument; }
 });
 
@@ -419,17 +606,19 @@ test('Visualizer initialization chooses mIV Original only without a saved curren
   const systems = { '16:9': JSON.parse(await assetText('presets/visualizer/16x9.json')) };
   const savedLayout = normalizeLayout(systems['16:9']['Harmony Lab']);
   for (const saved of [null, savedLayout]) {
-    let selected;
+    let selected, history = 0;
     const view = {
       store: { loadCurrent: async () => saved, loadSystemPresets: async () => systems },
-      setLayout(layout) { selected = normalizeLayout(layout); },
+      replaceLayout(layout, persist) { selected = layout; assert.equal(persist, false); },
+      recordHistory() { history++; },
       fail(error) { throw error; }
     };
     await VisualizerView.prototype.initialize.call(view);
     const expected = saved || systems['16:9']['mIV Original'];
     assert.deepEqual(selected, expected);
     assert.equal(layoutsEqual(selected, expected), true);
-    assert.equal(view.systems, systems);
+    assert.equal(history, 1);
+    assert.equal(view.systems, saved ? undefined : systems);
   }
 });
 
@@ -443,7 +632,9 @@ test('existing Lyrics layouts survive normalization, sharing and same-name user 
   const lyrics = original.items.filter(item => item.type === 'lyrics');
   assert.ok(lyrics.length > 0);
   const normalized = normalizeLayout(original);
-  assert.deepEqual(normalized.items.filter(item => item.type === 'lyrics'), lyrics);
+  assert.deepEqual(normalized.items.filter(item => item.type === 'lyrics'), lyrics.map(item => ({
+    ...item, params: { lyricsPart: '', lyricsVerse: '', ...item.params }
+  })));
   const snapshot = snapshotLayout(original);
   assert.deepEqual(decodeLayoutShare(encodeLayoutShare(original)), snapshot);
   const saved = new Map();
@@ -506,7 +697,7 @@ test('host lyrics never offer seeking even when the renderer reports a timed lyr
       classList: { toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); } }
     },
     showControls() {},
-    uiManager: { audioPlayer: {
+    uiManager: { t: key => key, audioPlayer: {
       stateManager: { getStateSnapshot: () => ({ seekBarEnabled: true }) },
       contextManager: { seek() { seeks++; } }
     } }
@@ -566,7 +757,7 @@ test('Counter layouts use the shared host media clock and show zero without a po
 test('host Counter clicks cannot reset or seek the media position, including while unavailable', async () => {
   const { VisualizerView } = await assetModule('js/visualizer/visualizer-view.js');
   const source = await assetText('js/visualizer/visualizer-view.js');
-  const clickBinding = source.match(/        this\.stage\.addEventListener\('click', event => \{ if \(!this\.resetCounterAt\(event\)\) this\.seekToLyrics\(event\); \}\);/)?.[0];
+  const clickBinding = source.match(/        this\.stage\.addEventListener\('click', event => \{ if \(!this\.activatePlaybackControl\(event\) && !this\.resetCounterAt\(event\)\) this\.seekToLyrics\(event\); \}\);/)?.[0];
   assert.ok(clickBinding);
   let playback = { time: 25, playing: true, speed: 1, source: '1', stamp: 0 }, click;
   const view = Object.assign(Object.create(VisualizerView.prototype), {
@@ -574,7 +765,7 @@ test('host Counter clicks cannot reset or seek the media position, including whi
     canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) },
     renderer: { counterAt: () => 'counter' },
     stage: { addEventListener(_name, handler) { click = handler; } },
-    uiManager: { audioManager: { getHostPlayback: () => playback },
+    uiManager: { t: key => key, audioManager: { getHostPlayback: () => playback },
       audioPlayer: { contextManager: { seek() { assert.fail('Counter must not seek'); } } } }
   });
   vm.runInNewContext(`(function () { ${clickBinding} }).call(view);`, { view });
@@ -591,7 +782,7 @@ test('host Counter clicks cannot reset or seek the media position, including whi
   }
 });
 
-test('excluded desktop entries leave ordinary A/B availability and imported Video data intact', async () => {
+test('excluded desktop entries leave ordinary A/B availability and imported player items intact', async () => {
   const { UIManager } = await assetModule('js/ui-manager.js');
   const html = await assetText('effetune.html');
   assert.ok(!html.includes('id="doubleBlindTestButton"'));
@@ -610,9 +801,11 @@ test('excluded desktop entries leave ordinary A/B availability and imported Vide
   const { createDefaultLayout, createItem, normalizeLayout, snapshotLayout, encodeLayoutShare, decodeLayoutShare } =
     await assetModule('js/visualizer/visualizer-model.js');
   const layout = createDefaultLayout();
-  const video = createItem('video', 'imported-video');
-  layout.items.push(video);
-  assert.deepEqual(normalizeLayout(layout).items.find(item => item.id === video.id), video);
+  for (const type of ['video', 'playback-control', 'seek-bar', 'track-info']) {
+    const item = createItem(type, `imported-${type}`);
+    layout.items.push(item);
+    assert.deepEqual(normalizeLayout(layout).items.find(candidate => candidate.id === item.id), item);
+  }
   assert.deepEqual(decodeLayoutShare(encodeLayoutShare(layout)), snapshotLayout(layout));
 });
 
@@ -623,7 +816,7 @@ test('categorized settings select supported UI panels and retain category select
   const categories = ['general', 'startup', 'display', 'controllers'];
   assert.ok(source.includes(`const categories = ${JSON.stringify(categories).replaceAll('"', "'").replaceAll(',', ', ')};`));
   assert.ok(source.includes('id="config-panel-${category}" hidden>'));
-  const unsupported = ['powerSaving', 'offlineOutput', 'remoteControl'];
+  const unsupported = ['powerSaving', 'offlineOutput', 'network'];
   const nodes = Object.fromEntries([...categories, ...unsupported].flatMap(category => {
     const panel = new Element('div');
     panel.hidden = true;
@@ -714,14 +907,22 @@ test('Visualizer startup preference opens once without changing host pipeline st
     ['last', undefined, 'visualizer'], ['last', 'library', 'visualizer'],
     ['last', 'invalid', 'visualizer'], ['unknown', 'visualizer', 'effects']
   ]) {
-    const app = new App();
-    let opened = 0;
-    app.startupConfig = { startupView, lastStartupView };
-    app.uiManager = { async showVisualizerView() { opened++; } };
-    await Promise.all([app.applyStartupViewPreference(), app.applyStartupViewPreference()]);
-    assert.equal(opened, expectedView === 'visualizer' ? 1 : 0);
-    assert.deepEqual(app.startupConfig, { startupView, lastStartupView });
-    assert.equal(app.uiManager.startupViewReady, true);
+    for (const visualizerStartupExpanded of [true, false, undefined]) {
+      for (const showSucceeded of [true, false]) {
+        const app = new App();
+        let opened = 0;
+        const expanded = [];
+        app.startupConfig = { startupView, lastStartupView, visualizerStartupExpanded };
+        app.uiManager = { async showVisualizerView() { opened++; return showSucceeded; },
+          visualizerView: { setExpanded: value => expanded.push(value) } };
+        await Promise.all([app.applyStartupViewPreference(), app.applyStartupViewPreference()]);
+        assert.equal(opened, expectedView === 'visualizer' ? 1 : 0);
+        assert.deepEqual(app.startupConfig, { startupView, lastStartupView, visualizerStartupExpanded });
+        assert.equal(app.uiManager.startupViewReady, true);
+        const shouldExpand = expectedView === 'visualizer' && visualizerStartupExpanded === true && showSucceeded;
+        assert.deepEqual(expanded, shouldExpand ? [true] : []);
+      }
+    }
   }
   const app = new App();
   const errors = [];
@@ -961,6 +1162,7 @@ test('startup navigation waits for native readiness and settles before revealing
       const sources = new VisualizerSources(audioManager);
       assert.equal(sources.getStatus(), disabled ? 'disabled' : 'unavailable');
       const context = { window, document, console, MIC_DENIED_PREFIX: 'Audio Error: Microphone',
+        isAndroidHost: () => false,
         displayAppVersion: async () => {}, waitForStylesheets: async () => {},
         requestAnimationFrame: callback => queueMicrotask(callback) };
       vm.runInNewContext(`this.App = class { ${['initialize', 'applyStartupViewPreference',
@@ -1090,7 +1292,13 @@ test('bundled settings persist supported choices and restore rejected edits', as
         await document.getElementById('startup-view-last').dispatchEvent('change');
         assert.equal(saved.startupView, success ? 'last' : 'effects');
         assert.equal(document.getElementById('startup-view-last').checked, success);
+        const expanded = document.getElementById('visualizer-startup-expanded');
+        assert.equal(expanded.disabled, !success, 'Last view supports expanded Visualizer startup');
+        expanded.checked = true;
+        await expanded.dispatchEvent('change');
+        assert.equal(saved.visualizerStartupExpanded, success ? true : undefined);
         await document.getElementById('startup-view-visualizer').dispatchEvent('change');
+        assert.equal(expanded.disabled, !success);
         const display = document.getElementById('spectrum-overlay-display');
         display.value = 'peakHold';
         await display.dispatchEvent('change');
@@ -1117,12 +1325,13 @@ test('bundled settings persist supported choices and restore rejected edits', as
       assert.equal(hdrStorage.get('effetune_visualizer_hdr'), 'true');
       assert.deepEqual(hdrApplied, [true]);
       assert.equal(saved.future, 42);
-      assert.equal(calls.filter(call => call.type === 'config/save').length, 7);
+      assert.equal(calls.filter(call => call.type === 'config/save').length, 8);
       assert.deepEqual(applied, success ? [['theme', 'paper'], ['spectrum', { quality: 'normal', peakHold: true }]] : []);
       await document.getElementById('close-btn').dispatchEvent('click');
       await showConfigDialog(true, {});
       assert.equal(document.getElementById('theme-select').value, saved.theme);
       assert.equal(document.getElementById('startup-view-visualizer').checked, success);
+      assert.equal(document.getElementById('visualizer-startup-expanded').checked, success);
       assert.equal(document.getElementById('spectrum-overlay-display').value, success ? 'peakHold' : 'instant');
       assert.equal(document.getElementById('frequency-preview-sound').value, saved.frequencyPreviewSound);
       assert.equal(document.getElementById('sfz-size-limit').value, String(saved.sfzMaxSizeMiB));
@@ -1133,9 +1342,9 @@ test('bundled settings persist supported choices and restore rejected edits', as
   } finally { Object.assign(globalThis, previous); }
 });
 
-test('UI asset generation rejects missing, renamed and duplicate Effects locale keys', async () => {
+test('UI asset generation rejects moved fork anchors and missing, renamed or duplicate Effects locale keys', async () => {
   const repository = fileURLToPath(new URL('../../', import.meta.url));
-  const temporary = await mkdtemp(path.join(repository, 'build', 'ui-locale-contract-'));
+  const temporary = await mkdtemp(path.join(repository, '.ui-assets-contract-'));
   const source = path.join(temporary, 'source'), output = path.join(temporary, 'output');
   const generator = path.join(repository, 'tools', 'build-ui-assets.mjs');
   let generation = 0;
@@ -1177,8 +1386,25 @@ test('UI asset generation rejects missing, renamed and duplicate Effects locale 
       }
       await writeFile(localePath, original);
     }
+    for (const [relative, anchor] of [
+      ['js/update-notification.js', 'EffeTune will restart when the update is complete.'],
+      ['js/ui/pipeline/wasm-execution-notice.js', 'reset audio or reload EffeTune.'],
+      ['js/electron/configIntegration.js', "${config.startupView === 'visualizer' ? '' : 'disabled'}"],
+      ['js/electron/configIntegration.js', "visualizerStartupExpanded.disabled = startupView !== 'visualizer';"],
+      ['js/visualizer/visualizer-view.js', '    lyrics() {'],
+      ['js/visualizer/visualizer-editor.js', 'byLabel(ITEM_TYPES.map(type =>']
+    ]) {
+      const file = path.join(source, relative);
+      const original = await readFile(file, 'utf8');
+      assert.equal(original.split(anchor).length, 2, relative);
+      await writeFile(file, original.replace(anchor, 'changed upstream anchor'));
+      await assert.rejects(generate(), /Expected exactly one upstream match|Unable to locate/,
+        `${relative}: a moved fork anchor must stop generation`);
+      await assert.rejects(readFile(path.join(output, '.stamp')), { code: 'ENOENT' });
+      await writeFile(file, original);
+    }
   } finally {
-    assert.equal(path.dirname(temporary), path.resolve(repository, 'build'));
+    assert.equal(path.dirname(temporary), path.resolve(repository));
     await rm(temporary, { recursive: true, force: true });
   }
 });
@@ -1200,7 +1426,7 @@ test('Last view is translated and its saved radio choice reopens without rewriti
   const previous = { window: globalThis.window, document: globalThis.document };
   try {
     for (const startupView of ['last', 'effects', 'visualizer', 'library']) {
-      const saved = { startupView, lastStartupView: 'effects', future: 42 };
+      const saved = { startupView, lastStartupView: 'effects', visualizerStartupExpanded: true, future: 42 };
       const writes = [];
       const context = await bootstrap(async serialized => {
         const { type, payload } = JSON.parse(serialized);
@@ -1213,12 +1439,16 @@ test('Last view is translated and its saved radio choice reopens without rewriti
       window.uiManager = { t: key => key };
       await showConfigDialog(true, {});
       assert.equal(document.getElementById(`startup-view-${startupView}`).checked, true);
+      assert.equal(document.getElementById('visualizer-startup-expanded').checked, true);
+      assert.equal(document.getElementById('visualizer-startup-expanded').disabled,
+        !['last', 'visualizer'].includes(startupView));
       assert.equal(writes.length, 0, 'opening settings alone never writes');
       const theme = document.getElementById('theme-select');
       theme.value = 'paper';
       await theme.dispatchEvent('change');
       assert.equal(writes[0].startupView, startupView, 'unrelated settings preserve the startup preference');
       assert.equal(writes[0].lastStartupView, 'effects');
+      assert.equal(writes[0].visualizerStartupExpanded, true);
       assert.equal(writes[0].future, 42);
       await document.getElementById('close-btn').dispatchEvent('click');
     }
@@ -1306,6 +1536,67 @@ test('SFZ reads return exact Uint8Array data across bounded native chunks and cl
     { readId: sfzReadId, offset: 393216, length: 6784 }
   ]);
   assert.equal(calls.at(-1).type, 'sfz/closeRead');
+});
+
+test('SoundFont metadata skips audio probing and range reads stay tied to the opened source revision', async () => {
+  const revision = 'c'.repeat(64);
+  const bytes = Uint8Array.from({ length: 400000 }, (_, index) => index % 256);
+  const request = { id: sfzRequest.id, relativePath: 'bank.sf2' };
+  const calls = [];
+  const context = await bootstrap(sfzFileHost(bytes, calls, ({ type, payload }) => {
+    if (type !== 'sfz/openRead') return undefined;
+    if (payload.revision && payload.revision !== revision) return { ok: false, code: 'source-changed' };
+    return { ok: true, data: { readId: sfzReadId, size: bytes.length, revision } };
+  }));
+  const bridge = context.window.electronAPI.sfzLibraryV1;
+  const stat = await bridge.statRelative(request);
+  assert.deepEqual({ ...stat.data }, { size: bytes.length, revision });
+  assert.deepEqual(calls.map(call => call.type), ['sfz/openRead', 'sfz/closeRead']);
+  calls.length = 0;
+  const range = await bridge.readRelativeRange({ ...request, offset: 3, length: bytes.length - 3, revision });
+  assert.equal(range.data.revision, revision);
+  assert.deepEqual(range.data.bytes, bytes.subarray(3));
+  assert.equal(calls[0].payload.revision, revision);
+  assert.deepEqual(calls.filter(call => call.type === 'sfz/readChunk').map(call => call.payload.offset), [3, 196611, 393219]);
+  assert.equal(calls.at(-1).type, 'sfz/closeRead');
+  calls.length = 0;
+  const stale = await bridge.readRelativeRange({ ...request, offset: 0, length: 4, revision: 'f'.repeat(64) });
+  assert.equal(stale.code, 'source-changed');
+  assert.deepEqual(calls.map(call => call.type), ['sfz/openRead']);
+});
+
+test('the generated SFZ bank reserves full pages for uneven PCM16 and floating-point samples', async () => {
+  const { parseSfz } = await assetModule('js/sfz/parser.js');
+  const { prepareStreamedSfzBank } = await assetModule('js/sfz/streamed-bank.js');
+  const { attachSfzSampleStreamWorker } = await assetModule('js/sfz/sample-stream-worker.js');
+  const { SFZ_SAMPLE_PAGE_FRAMES } = await assetModule('js/sfz/sample-stream.js');
+  const makeWaveReader = (name, frames) => {
+    const bytes = new Uint8Array(44 + frames * 2);
+    const view = new DataView(bytes.buffer);
+    const ascii = (offset, text) => bytes.set(new TextEncoder().encode(text), offset);
+    ascii(0, 'RIFF'); view.setUint32(4, bytes.length - 8, true); ascii(8, 'WAVE');
+    ascii(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true); view.setUint32(24, 48000, true); view.setUint32(28, 96000, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true); ascii(36, 'data');
+    view.setUint32(40, frames * 2, true);
+    return { size: bytes.length, revision: name, async readRange(offset, length) { return bytes.slice(offset, offset + length); } };
+  };
+  const readers = new Map([['long.wav', makeWaveReader('long', 17 * SFZ_SAMPLE_PAGE_FRAMES)],
+    ['short.wav', makeWaveReader('short', 1)]]);
+  const parsed = await parseSfz({ selectedPath: 'mixed.sfz', hasSample: name => readers.has(name),
+    readText: async () => '<region> sample=long.wav load_mode=1 key=60 <region> sample=short.wav load_mode=0 key=61' });
+  const workerFactory = () => {
+    const worker = { postMessage: data => queueMicrotask(() => endpoint.onmessage({ data })), terminate() {} };
+    const endpoint = { postMessage: data => queueMicrotask(() => worker.onmessage({ data })) };
+    attachSfzSampleStreamWorker(endpoint);
+    return worker;
+  };
+  const { descriptor } = await prepareStreamedSfzBank({ id: 'a'.repeat(24), parsed, maxBytes: 32 * 1024 * 1024,
+    createSampleReader: name => readers.get(name) }, { workerFactory, persistentCache: null });
+  const header = new Uint32Array(descriptor.payload, 32);
+  assert.equal(header[1], 10, 'both storage formats use the native mixed-layout bank');
+  assert.ok(header[16] >= 17, 'the packed cache admits the complete long sample');
+  assert.ok(header[14] - header[16] >= 1, 'the floating cache admits the complete short sample');
 });
 
 test('SFZ reads preserve missing and size-limit results and bound malformed/native failures', async () => {

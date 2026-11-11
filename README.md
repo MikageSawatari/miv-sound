@@ -1,9 +1,9 @@
 # mIV Sound
 
 mIV Sound is a modified version of [EffeTune Mixwright](https://github.com/Frieve-A/effetune-mixwright)
-by Frieve, based on upstream **v0.15.0** (`8c9a0a5`), for audio adjustment in
-[mImageViewer](https://mikage.to/mimageviewer/). Display version: **0.15.0-miv.7**;
-numeric build version: **0.15.0.1**. Please direct inquiries about this version
+by Frieve, based on upstream **v0.17.0** (`60c7629`), for audio adjustment in
+[mImageViewer](https://mikage.to/mimageviewer/). Display version: **0.17.0-miv.1**;
+numeric build version: **0.17.0.1**. Please direct inquiries about this version
 to mImageViewer.
 
 This repository is the [mIV Sound fork](https://github.com/MikageSawatari/miv-sound)
@@ -12,10 +12,12 @@ Open **Settings → About → Source code** to visit the mIV Sound repository.
 **Third party notices** beside it contains the complete upstream licenses.
 
 This version has its own product name, VST3 class IDs and musical-note icons.
+Its factory registers exactly one audio-effect class, using the existing mIV
+Sound ID. The upstream Instrument class is not registered in this fork.
 Settings, presets, SFZ references and WebView2 data live under the absolute
 `MIV_SOUND_DATA_DIR` supplied by mImageViewer (`plugin/` and `webview/`). A missing,
-empty or relative value fails initialization. On Windows, a non-empty
-`WEBVIEW2_USER_DATA_FOLDER` also fails initialization because it overrides
+empty or relative value fails initialization. On Windows, a defined
+`WEBVIEW2_USER_DATA_FOLDER` (even empty) also fails initialization because it overrides
 WebView2's explicit storage path. Preset extensions and the state
 format remain compatible. Counter is available in the add menu and Counter Gallery
 in the system presets. Counters display mImageViewer's media playback position
@@ -25,6 +27,8 @@ available host position (including stopped playback and Remote), they display ze
 Clicking a Counter does not reset it or seek. Playlist index remains zero because
 the host does not supply it. ProcessContext sample counts are not used for Counters.
 Copyright notices and upstream MIT licenses are preserved.
+The Visualizer add menu includes host Lyrics and Counter, and excludes Video,
+Playback Control, Seek Bar and Track Information. Saved item types remain supported.
 
 On Windows, initialize the submodules, install VS 2026 BuildTools, CMake 4.3 and
 Node 22, then run `build-miv.bat` (`build-miv.bat --no-test` skips CTest).
@@ -62,6 +66,8 @@ writer. Saving failures are logged; the next launch uses the last successfully
 saved view, or Visualizer if none exists. Existing startup preferences and saved
 layouts are never changed by this default. Existing users can select
 **Settings → Configuration → Startup → Last view** (「前回の表示」) to enable it.
+The expanded Visualizer startup preference also applies when Last view opens
+Visualizer; it does not change an Effects startup.
 Without a saved layout, Visualizer loads the first
 16:9 system preset, mIV Original. The tour does not start automatically in this
 view; it remains available from **Settings → Take the tour**.
@@ -85,6 +91,29 @@ The upstream README is retained below for reference.
 # EffeTune Mixwright
 
 EffeTune Mixwright brings EffeTune's C++ DSP engine and desktop interface to the VST® 3 format. Windows x64 is the primary target, with macOS arm64 and x86_64 as secondary targets. The plug-in handles one to eight audio channels and supports five-bus processing pipelines, a WebView interface, A/B state management, telemetry, and 1×, 2×, 4×, and 8× oversampling.
+
+- **Download:** [GitHub Releases](https://github.com/Frieve-A/effetune-mixwright/releases)
+- **Upstream:** [EffeTune](https://github.com/Frieve-A/effetune)
+
+## SoundFont Instrument
+
+Insert **EffeTune Mixwright Instrument** on a DAW instrument track. New instances
+start with just SoundFont Player. Choose an SF2, SF3, or SFZ instrument in the
+player, then send MIDI from a track or keyboard. Mixwright prepares the required
+samples within its instrument memory budget so playback can continue with the
+editor closed, including during a DAW render. If an instrument exceeds the
+budget, choose a smaller one. The plug-in saves a reference to the original
+instrument files; keep them in place when reopening a project.
+
+The existing **EffeTune Mixwright** audio effect retains its plug-in identity
+and audio inputs. It can also receive MIDI when the host routes MIDI to effects.
+
+Live DAW MIDI can drive the Visualizer's Notes, Drums, Guitar, MIDI Mixer, and
+MIDI Event List. When the host supplies tempo and musical position, the
+Visualizer's Rhythm Analyzer can use that beat grid. The DAW project stores
+each SoundFont Player channel's program and its current volume, pan, expression,
+reverb and chorus, including changes received over MIDI. Mixwright restores
+these values after the instrument loads. Mute and solo are session controls.
 
 ## Requirements
 
@@ -113,6 +142,14 @@ The main build artifacts are:
 - Headless host: `build/windows-release/src/tools/effetune-headless.exe`
 - WebView assets: `build/windows-release/webview-assets`
 
+## Keyboard Shortcuts
+
+Space is passed to the host unless a focused control needs it or the UI handles
+it, such as the Visualizer's Space+drag hand tool. Browser page scrolling remains
+suppressed. Holding Space sends a single press to the host, followed by its
+release, so key repeat does not repeatedly toggle playback. Text entry, control
+activation, composition, and Ctrl/Alt/Meta shortcuts retain their UI behavior.
+
 ## Windows Editor Startup
 
 WebView resources retain extended path prefixes and use native path separators,
@@ -132,7 +169,7 @@ rejects unexpected changes to the construction code when the dependency is updat
 Use the **Visualizer** header button to view and edit analyzer layouts fed by the
 native pipeline output. The **Effect Pipeline** button returns to effect editing.
 Visualizer presets and imported images use the VST WebView's local storage.
-The music player and music library remain outside the VST interface.
+The music player, music library, and network music remain outside the VST interface.
 Upstream's LAN remote control is not available in this VST build.
 The first-run tour explains DAW audio input and the supported views; reopen it
 with **Settings → Take the tour**. **Settings → Help** opens the guide.
@@ -143,10 +180,13 @@ host sample rate regardless of oversampling; clicking a Counter does not reset
 it. Negative project positions display as zero. A host that supplies no process
 context displays zero until it provides a position.
 The desktop Browser and Video playback remain outside the VST interface.
-The add-item menu omits Lyrics and Video, and the bundled presets omit
-Lyric Stage. Lyrics items in existing or imported layouts and user presets remain
+The add-item menu omits Lyrics, Video, Playback Control, Seek Bar, and Track
+Information, and the bundled presets omit Lyric Stage. Lyrics items in existing or imported layouts and user presets remain
 editable; live player lyrics are unavailable because audio comes from the DAW.
 Saved or imported Video items retain their layout data, with playback unavailable.
+Imported Playback Control, Seek Bar, and Track Information items also retain their layout data.
+Effect parameter locks and collapsed panels are saved with the host's plug-in
+state, A/B pipelines, presets, and undo history.
 
 Use **Settings → Configuration → Controllers** to open controller mapping settings.
 Controller mappings can toggle master bypass, switch A/B, and step through saved
@@ -156,7 +196,7 @@ presets. Player transport controls are omitted from the mapping choices.
 It also selects sine or bandpass noise for frequency audition and the SFZ bank
 size limit (64, 128, 256, 512, or 1024 MiB; 256 MiB by default).
 **Startup** selects Last view, Effect Pipeline or Visualizer when the editor opens;
-the pipeline itself continues to come from the host's plug-in state.
+Visualizer can also start expanded. The pipeline itself continues to come from the host's plug-in state.
 **Display** selects instantaneous or Peak Hold spectra for per-effect Spectrum
 Overlays, automatic or manual pipeline columns, and Visualizer HDR rendering.
 Automatic columns adapt to the editor width while retaining the saved manual
@@ -180,20 +220,24 @@ positions to the host output clock, applying additional audio output delay and
 reporting that applied delay to the host are still required. Visualizer analyzer
 sources have their own analysis settings.
 
-SFZ Note Player reads instruments and samples directly from their original files.
-Open **SFZ Library…**, choose **Import files…** for selected instruments or
+SoundFont Player and SoundFont Note Player read instruments and samples from
+their original files. Older projects that reference SFZ Note Player still load
+the same effect under its new name. Open **SoundFont Library…**, choose
+**Import files…** for selected instruments or
 **Import folder…** to register a folder, then **Load** an instrument. Search,
 filename/recent-import sorting, metadata badges, and bulk deletion are available.
 ARIA `.bank.xml` definitions alongside the instruments are used during preparation.
 File and folder references persist locally; the source files must
 remain available, and moving or deleting them makes the instrument unavailable
 until you import it again. **Delete** removes the local library reference and
-leaves the source files in place. Projects store local SFZ identifiers, so choose
-the instrument again when opening a project on another machine. The configured limit applies to each bank's preparation and
-decoded sample data, with a native SFZ asset budget of 1 GiB. Impulse-response
+leaves the source files in place. Projects store local instrument references, so
+choose the instrument again when opening a project on another machine. The
+configured limit applies to each bank's preparation and decoded sample data,
+with a native sample asset budget of 1 GiB. SF3 decoding also requires Vorbis
+support in the host WebView. Impulse-response
 assets retain their separate 32 MiB per-asset and 128 MiB total budgets.
 
-When an active Notes analyzer and SFZ Note Player read the same input with matching
+When an active Notes analyzer and SoundFont Note Player read the same input with matching
 note ranges, Mixwright reuses their note analysis where routing and timing allow it.
 Changing the input, note range or an intervening audio effect restores independent
 SFZ analysis.

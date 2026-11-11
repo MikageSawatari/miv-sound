@@ -46,11 +46,13 @@
           "mapping": "octave"
         },
         "params": {
+          "preferMidi": true,
           "pr": "High",
           "ly": "Horizontal",
           "kb": true,
           "kl": 100,
           "vl": true,
+          "ck": false,
           "ts": 3,
           "mn": 28,
           "mx": 100,
@@ -409,6 +411,8 @@
           "color": "#ffffff"
         },
         "params": {
+          "lyricsPart": "",
+          "lyricsVerse": "",
           "lyricsView": "line",
           "lyricsNext": true,
           "lyricsMotion": "step",
@@ -541,11 +545,13 @@
           "mapping": "octave"
         },
         "params": {
+          "preferMidi": true,
           "pr": "High",
           "ly": "Horizontal",
           "kb": true,
           "kl": 100,
           "vl": true,
+          "ck": false,
           "ts": 3,
           "mn": 28,
           "mx": 100,
@@ -904,6 +910,8 @@
           "color": "#ffffff"
         },
         "params": {
+          "lyricsPart": "",
+          "lyricsVerse": "",
           "lyricsView": "line",
           "lyricsNext": true,
           "lyricsMotion": "step",
@@ -1036,11 +1044,13 @@
           "mapping": "octave"
         },
         "params": {
+          "preferMidi": true,
           "pr": "High",
           "ly": "Horizontal",
           "kb": true,
           "kl": 100,
           "vl": true,
+          "ck": false,
           "ts": 3,
           "mn": 28,
           "mx": 100,
@@ -1399,6 +1409,8 @@
           "color": "#ffffff"
         },
         "params": {
+          "lyricsPart": "",
+          "lyricsVerse": "",
           "lyricsView": "line",
           "lyricsNext": true,
           "lyricsMotion": "step",
@@ -1531,11 +1543,13 @@
           "mapping": "octave"
         },
         "params": {
+          "preferMidi": true,
           "pr": "High",
           "ly": "Horizontal",
           "kb": true,
           "kl": 100,
           "vl": true,
+          "ck": false,
           "ts": 3,
           "mn": 28,
           "mx": 100,
@@ -1894,6 +1908,8 @@
           "color": "#ffffff"
         },
         "params": {
+          "lyricsPart": "",
+          "lyricsVerse": "",
           "lyricsView": "line",
           "lyricsNext": true,
           "lyricsMotion": "step",
@@ -2026,11 +2042,13 @@
           "mapping": "octave"
         },
         "params": {
+          "preferMidi": true,
           "pr": "High",
           "ly": "Horizontal",
           "kb": true,
           "kl": 100,
           "vl": true,
+          "ck": false,
           "ts": 3,
           "mn": 28,
           "mx": 100,
@@ -2389,6 +2407,8 @@
           "color": "#ffffff"
         },
         "params": {
+          "lyricsPart": "",
+          "lyricsVerse": "",
           "lyricsView": "line",
           "lyricsNext": true,
           "lyricsMotion": "step",

@@ -152,13 +152,15 @@ for (const aspect of ['16:9', '21:9', '4:3', '1:1', '9:16']) {
   await writeFile(presetPath, JSON.stringify({ 'mIV Original': mivOriginal[aspect], ...presets }, null, 2) + '\n', 'utf8');
 }
 // Shared modal/controller styling lives in the upstream library stylesheet.
-for (const entry of ['effetune-mobile.css', 'pipeline-analyzer.css']) {
+for (const entry of ['effetune-mobile.css', 'pipeline-analyzer.css', 'effetune-network-music.css']) {
   await rm(path.join(output, 'css', entry), { force: true });
 }
 await cp(path.join(projectRoot, 'ui-shim', 'vst-bootstrap.js'),
          path.join(output, 'vst-bootstrap.js'));
 await cp(path.join(projectRoot, 'ui-shim', 'vst-audio-manager.js'),
          path.join(output, 'vst-audio-manager.js'));
+await cp(path.join(projectRoot, 'ui-shim', 'vst-space-key.js'),
+         path.join(output, 'vst-space-key.js'));
 await mkdir(path.join(output, 'features', 'measurement'), { recursive: true });
 await cp(path.join(source, 'features', 'measurement', 'dataStorage.js'),
          path.join(output, 'features', 'measurement', 'dataStorage.js'));
@@ -235,6 +237,23 @@ if (!app.includes(originalImport)) {
 }
 app = app.replace(originalImport,
   `import { AudioManager } from '../vst-audio-manager.js';`);
+const remoteStartup = `            // LAN remote control (remote-v1); does nothing unless enabled in main.
+            import('./remote/remote-control.js')
+                .then(module => module.startRemoteControl(window))
+                .catch(error => console.warn('Remote control unavailable:', error));
+`;
+if (app.split(remoteStartup).length !== 2) throw new Error('Unable to locate excluded remote startup');
+app = app.replace(remoteStartup, '');
+const standaloneMidiStartup = /        const midiInputKey = window\.audioPreferences\?\.midiInputDeviceKey[\s\S]*?\n        \}\n/;
+if (!standaloneMidiStartup.test(app)) throw new Error('Unable to locate the standalone MIDI device startup');
+app = app.replace(standaloneMidiStartup, '');
+const spaceGuardImport = "import { installSpaceKeyGuard } from './utils/space-key-guard.js';";
+if (app.split(spaceGuardImport).length !== 2 || app.split('installSpaceKeyGuard();').length !== 2) {
+  throw new Error('Unable to locate the upstream Space key guard installation');
+}
+app = app.replace(spaceGuardImport,
+  "import { installVstSpaceKeyHandler } from '../vst-space-key.js';")
+  .replace('installSpaceKeyGuard();', 'installVstSpaceKeyHandler();');
 const libraryConstantsImport = `import { normalizeMusicLibraryStartupView } from './library/constants.js';`;
 if (!app.includes(libraryConstantsImport)) {
   throw new Error('Unable to locate the music-library constants import');
@@ -255,7 +274,7 @@ const startupViewPreference = /    applyStartupViewPreference\(\) \{[\s\S]*?\n  
 if (!startupViewPreference.test(app)) {
   throw new Error('Unable to locate the music-library startup preference');
 }
-app = app.replace(startupViewPreference, `    applyStartupViewPreference() {
+app = replaceOnce(app, startupViewPreference, `    applyStartupViewPreference() {
         this.startupViewPreferencePromise ??= this.openConfiguredStartupView();
         return this.startupViewPreferencePromise;
     }
@@ -266,7 +285,11 @@ app = app.replace(startupViewPreference, `    applyStartupViewPreference() {
             ? (config.lastStartupView === 'effects' ? 'effects' : 'visualizer')
             : config.startupView;
         if (startupView === 'visualizer') {
-            try { await this.uiManager?.showVisualizerView?.(); }
+            try {
+                if (await this.uiManager?.showVisualizerView?.() && this.startupConfig.visualizerStartupExpanded === true) {
+                    this.uiManager.visualizerView.setExpanded(true);
+                }
+            }
             catch (error) {
                 console.error('Error opening Visualizer startup view:', error);
                 this.uiManager?.setError?.('Visualizer could not be opened. Please try the Visualizer button.', true);
@@ -439,30 +462,14 @@ await writeFile(routingDialogPath, routingDialog, 'utf8');
 
 const visualizerViewPath = path.join(output, 'js', 'visualizer', 'visualizer-view.js');
 let visualizerView = await readText(visualizerViewPath);
-const playerMetadata = `    metadata() {
-        const player = this.uiManager.audioPlayer;
-        // OpenHome can retain the player and its last track after the UI closes.
-        if (!player?.ui?.container) return null;
-        const snapshot = player?.stateManager?.getStateSnapshot();
-        return snapshot?.currentTrack ? player.mediaSessionManager?.buildMetadata(snapshot) : null;
-    }`;
-if (visualizerView.split(playerMetadata).length - 1 !== 1) {
+const playerMetadata = /    metadata\(\) \{[\s\S]*?\n    \}(?=\n    lyrics\()/;
+const playerLyrics = /    lyrics\(\) \{[\s\S]*?\n    \}(?=\n    playbackTarget\()/;
+if (!playerMetadata.test(visualizerView) || !playerLyrics.test(visualizerView)) {
   throw new Error('Unable to locate the Visualizer metadata provider');
 }
-visualizerView = visualizerView.replace(playerMetadata, `    metadata() {
+visualizerView = replaceOnce(visualizerView, playerMetadata, `    metadata() {
         return this.uiManager.audioManager.getNowPlayingMetadata();
     }`);
-const playerLyrics = `    lyrics() {
-        const player = this.uiManager.audioPlayer;
-        if (!this.hasLyrics || !player?.ui?.container || !player.trackLyrics) return null;
-        const snapshot = player.stateManager.getStateSnapshot();
-        if (!snapshot.currentTrack) return null;
-        const data = player.trackLyrics.get(snapshot.currentTrack);
-        if (!data) return null;
-        const position = snapshot.isPlaying ? player.contextManager.getCurrentPlaybackTime() : snapshot.currentTrackPosition;
-        return { data, time: this.uiManager.audioManager.getAudiblePlaybackPosition(position, snapshot.playbackSpeed),
-            duration: snapshot.currentTrackDuration, isStopped: snapshot.isStopped };
-    }`;
 visualizerView = replaceOnce(visualizerView, playerLyrics, `    lyrics() {
         return this.uiManager.audioManager.getHostLyrics();
     }`);
@@ -489,7 +496,9 @@ visualizerView = replaceOnce(visualizerView, counterProvider, `    counters(now 
 visualizerView = replaceOnce(visualizerView, videoProvider, '    videoFrame() { return null; }\n');
 for (const integration of [
   "import { SynchronizedVideo } from '../ui/audio-player/synchronized-video.js';\n",
+  "import { formatTrackInformation, getTrackInformation } from '../ui/audio-player/track-information.js';\n",
   "import { hasPlaybackRegionDescriptor } from '../ui/audio-player/playback-region.js';\n",
+  "import { getMidiLyricsData } from '../midi/lyrics-timeline.js';\n",
   '        this.video = new SynchronizedVideo();\n',
   "        this.video.setEnabled(this.layout.items.some(item => item.type === 'video'));\n",
   '        this.video.setActive(!!this.feed?.visible);\n',
@@ -500,11 +509,62 @@ for (const integration of [
   }
   visualizerView = visualizerView.replace(integration, '');
 }
+const visualizerMidiProvider = /        this\.sources = new VisualizerSources\(uiManager\.audioManager,\n[\s\S]*?\n(?=        this\.currentPresetName)/;
+if (!visualizerMidiProvider.test(visualizerView)) throw new Error('Unable to locate the Visualizer MIDI source');
+visualizerView = visualizerView.replace(visualizerMidiProvider, `        this.sources = new VisualizerSources(uiManager.audioManager,
+            () => uiManager.audioManager.getLiveMidiPresentation?.() ?? null);
+`);
 await writeFile(visualizerViewPath, visualizerView, 'utf8');
+
+const visualizerMidiPath = path.join(output, 'js', 'visualizer', 'visualizer-midi.js');
+let visualizerMidi = await readText(visualizerMidiPath);
+const liveMidiBeat = '                beat: null, chord: inferMidiChord(notes) };';
+const liveMidiClock = '                position: presentation.position, playing: true, paused: false, speed: 1,';
+if (visualizerMidi.split(liveMidiBeat).length !== 2 || visualizerMidi.split(liveMidiClock).length !== 2) {
+  throw new Error('Unable to locate the Visualizer live MIDI clock');
+}
+visualizerMidi = visualizerMidi.replace(liveMidiClock, `                position: presentation.position, playing: presentation.playing, paused: presentation.paused, speed: 1,`)
+  .replace(liveMidiBeat, `                beat: presentation.beat, beatAt: presentation.beatAt, chord: inferMidiChord(notes) };`);
+await writeFile(visualizerMidiPath, visualizerMidi, 'utf8');
+
+const visualizerSourcesPath = path.join(output, 'js', 'visualizer', 'visualizer-sources.js');
+const visualizerSources = await readText(visualizerSourcesPath);
+const eventListProvider = /    getMidiEventList\(\) \{[\s\S]*?\n    \}(?=\n\n    _syncMidiMixerMetering)/;
+if (!eventListProvider.test(visualizerSources)) throw new Error('Unable to locate the Visualizer MIDI event list source');
+await writeFile(visualizerSourcesPath, visualizerSources.replace(eventListProvider, `    getMidiEventList() {
+        const presentation = this.getMidiPresentation();
+        return presentation?.eventRows ? { live: true, rows: presentation.eventRows,
+            position: presentation.eventRows.at(-1)?.seconds ?? 0 } : null;
+    }`).replace("import { getMidiEventList } from '../midi/event-list.js';\n", ''), 'utf8');
+
+const midiEventListPath = path.join(output, 'js', 'visualizer', 'visualizer-midi-event-list.js');
+const midiEventList = await readText(midiEventListPath);
+const eventListPosition = 'cell(row.position, 1, y, position.flatMap((text, index) => [';
+const eventListHeading = 'COLUMNS.forEach((label, column) => cell(label, column, headerHeight / 2));';
+if (!midiEventList.includes(eventListPosition) || !midiEventList.includes(eventListHeading)) {
+  throw new Error('Unable to locate the Visualizer MIDI event list position display');
+}
+await writeFile(midiEventListPath, midiEventList
+  .replace(eventListPosition, 'cell(row.position, 1, y, data?.live ? null : position.flatMap((text, index) => [')
+  .replace(eventListHeading, `COLUMNS.forEach((label, column) => cell(data?.live && column === 1 ? 'Time (s)' : label, column, headerHeight / 2));`), 'utf8');
+
+const visualizerRendererPath = path.join(output, 'js', 'visualizer', 'visualizer-renderer.js');
+let visualizerRenderer = await readText(visualizerRendererPath);
+for (const integration of [
+  "import { isPwaNetworkArtworkUrl } from '../network-music/pwa-connection.js';\n",
+  "            if (isPwaNetworkArtworkUrl(url)) image.crossOrigin = 'anonymous';\n"
+]) {
+  if (visualizerRenderer.split(integration).length !== 2) {
+    throw new Error('Unable to locate excluded network artwork integration');
+  }
+  visualizerRenderer = visualizerRenderer.replace(integration, '');
+}
+await writeFile(visualizerRendererPath, visualizerRenderer, 'utf8');
 
 const tourPath = path.join(output, 'js', 'ui', 'onboarding-tour.js');
 let tour = await readText(tourPath);
 for (const [original, replacement] of [
+  ["    { id: 'browser', target: '#browserButton' },\n", ''],
   ["{ id: 'sound', target: '#openMusicButton', mobileTarget: '#mobilePlayerView .mobile-open-music', mobileBody: true, view: 'player' }", "{ id: 'sound', target: '#pipeline' }"],
   ["{ id: 'views', target: '#openLibraryButton', mobileTarget: '.mobile-bottom-button[data-view=\"library\"]', mobileBody: true }", "{ id: 'views', target: '#visualizerButton' }"],
   ["{ id: 'help', target: '#whatsThisLink', mobileTarget: null, mobileBody: true }", "{ id: 'help', target: '#settingsMenuButton' }"]
@@ -516,12 +576,17 @@ await writeFile(tourPath, tour, 'utf8');
 
 const eventHandlerPath = path.join(output, 'js', 'ui', 'pipeline', 'ui-event-handler.js');
 let eventHandler = await readText(eventHandlerPath);
-const lyricsAttachmentImport = "import { attachLyricsFiles } from '../audio-player/lyrics-file-links.js';\n";
-const lyricsAttachmentCall = "                            attachLyricsFiles(musicFiles, files.filter(file => /\\.lrc$/i.test(file.name || '')));\n";
-if (eventHandler.split(lyricsAttachmentImport).length !== 2 || eventHandler.split(lyricsAttachmentCall).length !== 2) {
+const musicAttachmentsImport = "import { attachLyricsFiles, attachArtworkFiles } from '../audio-player/lyrics-file-links.js';\n";
+const musicExtensions = /^import \{ SUPPORTED_AUDIO_EXTENSIONS \} from '\.\.\/\.\.\/library\/constants\.js';\n\nconst PLAYBACK_AUDIO_EXTENSIONS[\s\S]*?\n\}(?=\n\nfunction isPlaylistFile)/m;
+const musicFiles = /                    \/\/ Check for music files\n                    const musicFiles = files\.filter\(isSupportedPlaybackAudioFile\);\n/;
+const musicDrop = /                    \/\/ Process music files \(if any and no preset files\)\n[\s\S]*?\n                    \}(?=\s*return false;)/;
+if (eventHandler.split(musicAttachmentsImport).length !== 2 || !musicDrop.test(eventHandler) ||
+    !musicExtensions.test(eventHandler) || !musicFiles.test(eventHandler)) {
   throw new Error('Unable to locate the excluded music lyrics attachment workflow');
 }
-eventHandler = eventHandler.replace(lyricsAttachmentImport, '').replace(lyricsAttachmentCall, '');
+eventHandler = eventHandler.replace(musicAttachmentsImport, '').replace(musicDrop, '')
+  .replace(musicExtensions, 'const PLAYLIST_EXTENSION_PATTERN = /\\.(m3u8?|pls|xspf)$/i;')
+  .replace(musicFiles, '');
 await writeFile(eventHandlerPath, eventHandler, 'utf8');
 
 const visualizerEditorPath = path.join(output, 'js', 'visualizer', 'visualizer-editor.js');
@@ -531,16 +596,16 @@ if (visualizerEditor.split(visualizerAddChoices).length - 1 !== 1) {
   throw new Error('Unable to locate Visualizer add-item choices');
 }
 visualizerEditor = visualizerEditor.replace(visualizerAddChoices,
-  "byLabel(ITEM_TYPES.filter(type => type !== 'video').map(type =>");
-const visualizerChannels = `            const channels = [['', '1–2'], ['L', 'L'], ['R', 'R'], ...Array.from({ length: 7 }, (_, i) => [\`\${i * 2 + 3}\${i * 2 + 4}\`, \`\${i * 2 + 3}–\${i * 2 + 4}\`]), ...Array.from({ length: 16 }, (_, i) => [\`\${i + 1}\`, \`\${i + 1}\`])];
-            this.field(properties, this.t('visualizer.channel', 'Channel'), 'select', item.channel || '', value => { item.channel = value || null; this.changed(); }, { values: channels });`;
-if (visualizerEditor.split(visualizerChannels).length - 1 !== 1) {
+  "byLabel(ITEM_TYPES.filter(type => !['video', 'playback-control', 'seek-bar', 'track-info'].includes(type)).map(type =>");
+const visualizerChannels = /^            const channels = \[.*?\];\n(?=[\s\S]*?this\.field\(properties, this\.t\('visualizer\.channel')/gm;
+if ([...visualizerEditor.matchAll(visualizerChannels)].length !== 1) {
   throw new Error('Unable to locate Visualizer channel choices');
 }
 visualizerEditor = visualizerEditor.replace(visualizerChannels, `            const channels = [['', '1–2'], ['L', 'L'], ['R', 'R'], ...Array.from({ length: 3 }, (_, i) => [\`\${i * 2 + 3}\${i * 2 + 4}\`, \`\${i * 2 + 3}–\${i * 2 + 4}\`]), ...Array.from({ length: 8 }, (_, i) => [\`\${i + 1}\`, \`\${i + 1}\`])];
             const unavailableChannel = item.channel && !channels.some(([value]) => value === item.channel);
             if (unavailableChannel) channels.push([item.channel, \`Unavailable in this plug-in (\${item.channel})\`]);
-            const channelSelect = this.field(properties, this.t('visualizer.channel', 'Channel'), 'select', item.channel || '', value => { item.channel = value || null; this.changed(); }, { values: channels });
+`).replace("            this.field(properties, this.t('visualizer.channel', 'Channel'),", `            const channelSelect = this.field(properties, this.t('visualizer.channel', 'Channel'),`)
+  .replace('{ values: channels, disabled: midiMode });', `{ values: channels, disabled: midiMode });
             if (unavailableChannel) {
                 for (const option of channelSelect.options) option.disabled = option.value === item.channel;
             }`);
@@ -613,6 +678,24 @@ tiltEq = tiltEq.replace(tiltEqPivotRefresh, `            const pivotFrequencyHel
             }`);
 await writeFile(tiltEqPath, tiltEq, 'utf8');
 
+const pluginManagerPath = path.join(output, 'js', 'plugin-manager.js');
+let pluginManager = await readText(pluginManagerPath);
+const pluginManagerClass = 'export class PluginManager {';
+const pluginAvailability = '    isPluginAvailable(name) {\n';
+const pluginLookup = '        const PluginClass = this.pluginClasses[name];';
+if ([pluginManagerClass, pluginAvailability, pluginLookup].some(anchor => pluginManager.split(anchor).length !== 2)) {
+  throw new Error('Unable to locate plug-in availability and creation for the SoundFont Note Player alias');
+}
+pluginManager = pluginManager.replace(pluginManagerClass, `// Existing states and presets can refer to the instrument by its old name or stable DSP type.
+function resolvePluginName(name) {
+    return name === 'SFZ Note Player' || name === 'SFZNotePlayerPlugin' ? 'SoundFont Note Player' : name;
+}
+
+${pluginManagerClass}`)
+  .replace(pluginAvailability, `${pluginAvailability}        name = resolvePluginName(name);\n`)
+  .replace(pluginLookup, '        const PluginClass = this.pluginClasses[resolvePluginName(name)];');
+await writeFile(pluginManagerPath, pluginManager, 'utf8');
+
 const historyPath = path.join(output, 'js', 'ui', 'pipeline', 'history-manager.js');
 let history = await readText(historyPath);
 const historySerialization =
@@ -649,6 +732,69 @@ if (history.split(historyWorkletUpdate).length - 1 !== 1) {
 }
 history = history.replace(historyWorkletUpdate, '');
 await writeFile(historyPath, history, 'utf8');
+
+const itemBuilderPath = path.join(output, 'js', 'ui', 'pipeline', 'pipeline-item-builder.js');
+let itemBuilder = await readText(itemBuilderPath);
+const saveUIState = `    saveUIState() {
+        this.pipelineManager?.historyManager?.saveState();`;
+if (itemBuilder.split(saveUIState).length !== 2) {
+  throw new Error('Unable to locate effect UI state persistence');
+}
+itemBuilder = itemBuilder.replace(saveUIState, `    saveUIState() {
+        this.audioManager.persistPluginUIState();
+        this.pipelineManager?.historyManager?.saveState();`);
+await writeFile(itemBuilderPath, itemBuilder, 'utf8');
+
+const sectionHandlerPath = path.join(output, 'js', 'ui', 'pipeline', 'pipeline-section-handler.js');
+let sectionHandler = await readText(sectionHandlerPath);
+const sectionUIState = `        this.updateAllTooltips();
+        this.pipelineManager?.historyManager?.saveState();
+        this.pipelineCore.updateURL();`;
+if (sectionHandler.split(sectionUIState).length !== 2) {
+  throw new Error('Unable to locate section UI state persistence');
+}
+sectionHandler = sectionHandler.replace(sectionUIState, `        this.updateAllTooltips();
+        this.pipelineCore.itemBuilder.saveUIState();`);
+await writeFile(sectionHandlerPath, sectionHandler, 'utf8');
+
+// Only Web MIDI is available in the VST WebView. Drop the inactive Android
+// integration before it pulls the excluded music player into the module graph.
+const midiManagerPath = path.join(output, 'js', 'midi', 'midi-controller-manager.js');
+let midiManager = await readText(midiManagerPath);
+for (const [original, replacement] of [
+  ["import { isAndroidHost, getAndroidBridge } from '../android/bridge.js';\n", ''],
+  ["import { requestAndroidMidiAccess, prepareAndroidMidiConfiguration, subscribeAndroidMidiActions } from '../android/midi.js';\n", ''],
+  ['    if (isAndroidHost(this.window)) this.unsubscribeNativeActions = subscribeAndroidMidiActions(this.window);\n', ''],
+  ['isAndroidHost(this.window) ? [] : this.store.mappings', 'this.store.mappings'],
+  ["isAndroidHost(this.window) || typeof this.navigator?.requestMIDIAccess === 'function'", "typeof this.navigator?.requestMIDIAccess === 'function'"],
+  [`    if (isAndroidHost(this.window)) {
+      await this.syncNativeConfiguration();
+      if (this.disposed) return;
+    }
+`, ''],
+  [`  syncNativeConfiguration() {
+    const config = prepareAndroidMidiConfiguration(this.store, this.adapter, this.learnActive);
+    const pending = (this.nativeConfigPromise || Promise.resolve()).catch(() => {}).then(() =>
+      getAndroidBridge().request('midi.configure', config));
+    this.nativeConfigPromise = pending;
+    return pending;
+  }
+
+`, ''],
+  [`request = isAndroidHost(this.window) ? requestAndroidMidiAccess()
+        : Promise.resolve(this.navigator.requestMIDIAccess({ sysex }));`,
+    'request = Promise.resolve(this.navigator.requestMIDIAccess({ sysex }));'],
+  ['    const wasLearning = this.learnActive;\n', ''],
+  [`    if (wasLearning && !this.disposed && isAndroidHost(this.window)) {
+      void this.syncNativeConfiguration().catch(error => console.error('Android MIDI learn cleanup failed:', error));
+    }
+`, '']
+]) {
+  if (!midiManager.includes(original)) throw new Error('Unable to adapt Android MIDI integration');
+  midiManager = midiManager.replaceAll(original, replacement);
+}
+await writeFile(midiManagerPath, midiManager, 'utf8');
+await rm(path.join(output, 'js', 'android', 'midi.js'), { force: true });
 
 // Controller targets share a pure player-speed utility even when no player is packaged.
 await cp(path.join(source, 'js', 'ui', 'audio-player', 'playback-speed.js'),
@@ -706,6 +852,13 @@ await writeFile(pipelineManagerPath, pipelineManager, 'utf8');
 const uiManagerPath = path.join(output, 'js', 'ui-manager.js');
 let uiManager = await readText(uiManagerPath);
 uiManager = "import { saveConfig } from './electron/config-store.js';\n" + uiManager;
+const networkMusicInitializer = '            void this.initializeNetworkMusic();\n';
+const networkMusicMethod = /    async initializeNetworkMusic\(\) \{[\s\S]*?\n    \}\n/;
+if (uiManager.split(networkMusicInitializer).length !== 2 || !networkMusicMethod.test(uiManager)) {
+  throw new Error('Unable to locate the excluded network music initialization');
+}
+uiManager = uiManager.replace(networkMusicInitializer, '').replace(networkMusicMethod, '');
+await rm(path.join(output, 'js', 'network-music'), { recursive: true, force: true });
 const browserImport = "import { BrowserView } from './browser/browser-view.js';\n";
 const browserProvider = /    showBrowserView\(\) \{[\s\S]*?\n    \}\n(?=\n    updateViewSwitchButtons)/;
 if (uiManager.split(browserImport).length !== 2 || !browserProvider.test(uiManager)) {
@@ -778,7 +931,9 @@ uiManager = uiManager.replace(urlReflectionGate, `        // The VST WebView has
         // would only re-encode the whole pipeline on every parameter change.
         this.urlReflectionEnabled = false;`);
 for (const excludedImport of [
-  `import { attachLyricsFiles } from './ui/audio-player/lyrics-file-links.js';\n`,
+  `import { attachLyricsFiles, attachArtworkFiles } from './ui/audio-player/lyrics-file-links.js';\n`,
+  `import { getDsdPlaybackErrorKey } from './ui/audio-player/dsd-source.js';\n`,
+  `import { SCORE_EXTENSIONS } from './midi/score-file.js';\n`,
   `import { PipelineAnalyzerController } from './pipeline-analyzer/controller.js';\n`,
   `import { PipelineAnalyzerUI } from './pipeline-analyzer/ui.js';\n`,
   `import { AudioPlayer } from './ui/audio-player.js';\n`,
@@ -860,6 +1015,12 @@ const webPlaybackSelectionMethod = /    async openWebPlaybackSelection\(files, g
 if (!webPlaybackSelectionMethod.test(uiManager)) {
   throw new Error('Unable to locate current web playback selection method');
 }
+const webMusicPickerConstants = /^const WEB_MUSIC_FILE_ACCEPT = [\s\S]*?^\}\];\n/m;
+const webMusicPicker = /    initOpenMusicButton\(\) \{[\s\S]*?(?=    async openWebPlaybackSelection\()/;
+if (!webMusicPickerConstants.test(uiManager) || !webMusicPicker.test(uiManager)) {
+  throw new Error('Unable to locate the excluded music file picker');
+}
+uiManager = uiManager.replace(webMusicPickerConstants, '').replace(webMusicPicker, '');
 uiManager = uiManager.replace(webPlaybackSelectionMethod,
   `    async openWebPlaybackSelection() { return false; }
 
@@ -993,6 +1154,8 @@ for (const [relativePath, originals] of [
   ]],
   ['js/ui-manager.js', ['Starting EffeTune…']],
   ['js/startup.js', ['EffeTune could not start. Reload the app and try again.']],
+  ['js/update-notification.js', ['EffeTune will restart when the update is complete.']],
+  ['js/ui/pipeline/wasm-execution-notice.js', ['This effect is not running because WebAssembly audio processing is unavailable. Check "Use WebAssembly audio processing" in Audio Configuration. If it is enabled, reset audio or reload EffeTune.']],
   ['js/visualizer/visualizer-view.js', ['This Visualizer link could not be read. It may be incomplete or made with a newer version of EffeTune. Copy the whole link again, or update EffeTune.']],
   ['js/visualizer/visualizer-feed.js', ['EffeTune Visualizer']],
   ['js/midi/midi-mapping-dialog.js', ['The MIDI system did not respond. MIDI stays off until EffeTune is restarted; keyboard and gamepad mappings keep working.']],
@@ -1095,6 +1258,24 @@ await writeFile(audioIoPath, audioIo, 'utf8');
 
 const configIntegrationPath = path.join(output, 'js', 'electron', 'configIntegration.js');
 let configIntegration = await readText(configIntegrationPath);
+const networkSettingsImport = "import { NetworkMusicSettings } from '../network-music/settings-view.js';\n";
+const networkSettingsConstruction = `  const networkSettings = isElectron ? new NetworkMusicSettings({
+    root: document.getElementById('config-panel-network'), api: networkMusicAPI, remoteSettings: remoteControlSettings, translate: t
+  }) : null;
+  await networkSettings?.mount();`;
+const networkSettingsRefresh = 'await Promise.all([refreshOpenHomeStatus(), refreshAirPlayStatus(), refreshLibrarySharing()]);';
+const browserRulesImport = "import { validateRules } from '../browser/url-rules.js';\n";
+const browserRulesSave = /  document.getElementById\('browser-rules-save'\)\?\.addEventListener\('click', async \(\) => \{[\s\S]*?\n  \}\);\n/;
+if (configIntegration.split(networkSettingsImport).length !== 2 ||
+    configIntegration.split(networkSettingsConstruction).length !== 2 ||
+    configIntegration.split(networkSettingsRefresh).length !== 2 ||
+    configIntegration.split(browserRulesImport).length !== 2 || !browserRulesSave.test(configIntegration)) {
+  throw new Error('Unable to locate excluded network/browser settings dependencies');
+}
+configIntegration = configIntegration.replace(networkSettingsImport, '')
+  .replace(networkSettingsConstruction, '  const networkSettings = null;')
+  .replace(networkSettingsRefresh, 'await Promise.all([refreshOpenHomeStatus(), refreshAirPlayStatus()]);')
+  .replace(browserRulesImport, '').replace(browserRulesSave, '');
 const libraryConfigImport = `import {
   MUSIC_LIBRARY_STARTUP_VIEWS,
   normalizeMusicLibraryStartupView
@@ -1117,7 +1298,7 @@ configIntegration = configIntegration.replace(configCategories,
 configIntegration = configIntegration.replace(configPanels,
   '${Object.keys(categoryPanels).map(category => `\n          <div class="config-category-panel" id="config-panel-${category}" hidden>');
 const browserStartup = /            \$\{isElectron \? `<div class="radio-container">\n              <input type="radio" name="startup-view" id="startup-view-browser"[\s\S]*?\n            <\/div>` : ''\}\n/;
-const browserCategory = /      browser: `[\s\S]*?`,\n(?=      remoteControl:)/;
+const browserCategory = /      browser: `[\s\S]*?`,\n(?=      network:)/;
 const startupChoices = "const startupViews = isElectron ? ['effects', 'library', 'visualizer', 'browser'] : ['effects', 'library', 'visualizer'];";
 if (!browserStartup.test(configIntegration) || !browserCategory.test(configIntegration) ||
     !configIntegration.includes(startupChoices)) {
@@ -1146,6 +1327,13 @@ configIntegration = replaceOnce(configIntegration,
 configIntegration = replaceOnce(configIntegration,
   "    document.getElementById('startup-view-effects'),",
   "    document.getElementById('startup-view-last'),\n    document.getElementById('startup-view-effects'),");
+// Last view can resolve to Visualizer too; retain the same expanded preference.
+configIntegration = replaceOnce(configIntegration,
+  "${config.startupView === 'visualizer' ? '' : 'disabled'}",
+  "${['last', 'visualizer'].includes(config.startupView) ? '' : 'disabled'}");
+configIntegration = replaceOnce(configIntegration,
+  "visualizerStartupExpanded.disabled = startupView !== 'visualizer';",
+  "visualizerStartupExpanded.disabled = !['last', 'visualizer'].includes(startupView);");
 await writeFile(configIntegrationPath, configIntegration, 'utf8');
 
 const clipboardPath = path.join(output, 'js', 'ui', 'pipeline', 'clipboard-manager.js');
@@ -1159,7 +1347,7 @@ await writeFile(clipboardPath, clipboard, 'utf8');
 
 const columnsPath = path.join(output, 'js', 'ui', 'pipeline', 'pipeline-column-manager.js');
 let columns = await readText(columnsPath);
-const saveColumns = `            localStorage.setItem('pipelineColumns', columns);`;
+const saveColumns = `            getSettingsStorage().setItem('pipelineColumns', columns);`;
 if (!columns.includes(saveColumns)) {
   throw new Error('Unable to locate column preference persistence');
 }
@@ -1182,4 +1370,57 @@ await rm(path.join(output, 'js', 'ui', 'audio-player.js'), { force: true });
 await rm(path.join(output, 'js', 'pipeline-analyzer'), { recursive: true, force: true });
 await rm(path.join(output, 'js', 'ui', 'pipeline', 'file-processor.js'), { force: true });
 await rm(path.join(output, 'js', 'audio', 'offline-processor.js'), { force: true });
+await rm(path.join(output, 'js', 'audio', 'dsd'), { recursive: true, force: true });
+// Keep the live MIDI state and sampler helpers, without the standalone score player.
+for (const file of [
+  'android/player-context.js', 'audio/midi-offline.js', 'midi/musicxml-parser.js',
+  'midi/score-file.js', 'midi/score-worker.js', 'midi/smf-parser.js', 'midi/smf-worker.js'
+]) {
+  await rm(path.join(output, 'js', file), { force: true });
+}
+const streamedBankPath = path.join(output, 'js', 'sfz', 'streamed-bank.js');
+let streamedBank = await readText(streamedBankPath);
+const residentRanges = `    const ranges = storage ? sfzResidentRanges(parsed.regions, samples, storage.mandatory)
+      : new Map(paths.map(path => [path, []]));
+    if (!storage) for (const path of new Set([...oscillators.samples.keys(), ...effectSamplePaths(parsed.effects)]))
+      ranges.get(path)?.push([0, samples.get(path).frames]);`;
+const buildStreamedBank = `  const build = async (context, budget = maxBytes, estimate = estimateEffectBytes, previous = null) => {`;
+const requiredPages = `    const required = [];
+    for (const [sample, path] of paths.entries()) for (const [first, end] of ranges.get(path))
+      for (let pageIndex = Math.floor(first / 4096); pageIndex <= Math.floor((end - 1) / 4096); pageIndex++)
+        required.push(Object.freeze({ sample, pageIndex }));
+    const minimum = storage ? maximumPlan.minimumSlots : required.length + 1;`;
+const providerPreload = '        await provider.preload(required);';
+const providerReady = '    descriptor.materializeForContext = async (context, nextBudget, nextEstimate) => {';
+for (const pattern of [residentRanges, buildStreamedBank, requiredPages, providerPreload, providerReady]) {
+  if (streamedBank.split(pattern).length !== 2) throw new Error('Unable to configure a fully resident native instrument');
+}
+streamedBank = streamedBank.replace(residentRanges, `    const ranges = storage ? sfzResidentRanges(parsed.regions, samples, new Set(paths))
+      : new Map(paths.map(path => [path, [[0, samples.get(path).frames]]]));`)
+  .replace(buildStreamedBank, `  // The native host retains decoded PCM for topology and audio-configuration changes.
+  const replayBytes = factory.samples.reduce((total, sample) => total + sample.frames * sample.channels * 4, 0);
+${buildStreamedBank}
+    budget -= replayBytes;
+    if (budget < 1) throw sfzError('too-large', 'The instrument exceeds the SoundFont memory limit.');`)
+  .replace(requiredPages, `    const required = factory.samples.reduce((count, sample) => count + Math.ceil(sample.frames / 4096), 0);
+    const minimum = storage ? maximumPlan.minimumSlots : required + 1;`)
+  .replace(providerPreload, '        // Mixwright prepares the full resident bank before native commit.')
+  .replace(buildStreamedBank, `  // Reuse upstream's validated PCM offsets and source revision for native SF2 reads.
+  let nativeSf2 = null;
+  if (parsed.modulation?.format === 'sf2' && paths.every(path => readers.has(path))) {
+    const sources = await Promise.all(paths.map(path => readers.get(path)));
+    const source = sources[0]?.rangeSource;
+    if (source?.kind === 'protected' && /\\.sf2$/i.test(source.relativePath) && sources.every(reader =>
+      reader.pcm?.format === 'sf2-pcm' && reader.rangeSource === source)) {
+      nativeSf2 = {
+        id: source.bankId, relativePath: source.relativePath, revision: source.revision,
+        samples: sources.map(({ pcm }) => [pcm.dataOffset, pcm.frames, pcm.lowByteOffset])
+      };
+    }
+  }
+${buildStreamedBank}`)
+  .replace(providerReady, `    // Runtime factories survive PluginBase asset replay.
+    if (nativeSf2) descriptor.sampleProviderFactory.nativeSf2 = nativeSf2;
+${providerReady}`);
+await writeFile(streamedBankPath, streamedBank, 'utf8');
 await writeFile(path.join(output, '.stamp'), `${productName} WebView assets\n`, 'utf8');

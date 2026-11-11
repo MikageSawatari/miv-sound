@@ -9,6 +9,7 @@
 
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
+#include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "public.sdk/source/vst/utility/memoryibstream.h"
 
 #include <Windows.h>
@@ -65,6 +66,7 @@ private:
 };
 
 void testIdentity(Plugin &dll, const char *path) {
+  expect(dll.factory->countClasses() == 1, "ship exactly one mIV Sound audio-effect class");
   PFactoryInfo info{};
   expect(dll.factory->getFactoryInfo(&info) == kResultOk &&
              std::string(info.vendor) == "mImageViewer" &&
@@ -83,7 +85,12 @@ void testIdentity(Plugin &dll, const char *path) {
   const std::string name = "mIV Sound";
 #endif
   expect(expected == FUID::fromTUID(cls.cid) && std::string(cls.name) == name &&
+             std::string(cls.category) == kVstAudioEffectClass &&
              std::string(cls.version) == EFFETUNE_PLUGIN_VERSION_STR, "isolated identity and display version");
+  IComponent *instrument = nullptr;
+  expect(dll.factory->createInstance(plugin::kInstrumentId.toTUID(), IComponent::iid.toTUID(),
+             reinterpret_cast<void **>(&instrument)) != kResultOk && instrument == nullptr,
+         "the upstream instrument ID is not registered");
 
   DWORD unused = 0;
   std::vector<char> resource(GetFileVersionInfoSizeA(path, &unused));
@@ -92,10 +99,10 @@ void testIdentity(Plugin &dll, const char *path) {
   VS_FIXEDFILEINFO *version = nullptr;
   UINT bytes = 0;
   expect(VerQueryValueA(resource.data(), "\\", reinterpret_cast<void **>(&version), &bytes) &&
-             bytes == sizeof(*version) && version->dwFileVersionMS == MAKELONG(15, 0) &&
+             bytes == sizeof(*version) && version->dwFileVersionMS == MAKELONG(17, 0) &&
              version->dwFileVersionLS == MAKELONG(1, 0) &&
              version->dwProductVersionMS == version->dwFileVersionMS &&
-             version->dwProductVersionLS == version->dwFileVersionLS, "PE numeric version is 0.15.0.1");
+             version->dwProductVersionLS == version->dwFileVersionLS, "PE numeric version is 0.17.0.1");
 }
 
 void testInvalidDirectories(Plugin &dll, const fs::path &root) {
@@ -205,7 +212,8 @@ void testLegacyState(Plugin &dll, const char *fixture) {
   std::ifstream input(fixture, std::ios::binary);
   std::string json{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
   expect(!json.empty(), "read synthetic shipped mIV state file");
-  for (const auto &oldVersion : {std::string("0.14.0"), std::string("0.11.1")}) {
+  for (const auto &oldVersion : {std::string("0.14.0"), std::string("0.11.1"),
+                                 std::string("0.15.0-miv.7")}) {
     auto document = json;
     document.replace(document.find("0.14.0"), 6, oldVersion);
     auto component = owned(dll.create());
