@@ -225,7 +225,8 @@ sources have their own analysis settings.
 
 SoundFont Player and SoundFont Note Player read instruments and samples from
 their original files. Older projects that reference SFZ Note Player still load
-the same effect under its new name. Open **SoundFont Library…**, choose
+the same effect with the current SoundFont Note Player heading and saved stage
+name. Open **SoundFont Library…**, choose
 **Import files…** for selected instruments or
 **Import folder…** to register a folder, then **Load** an instrument. Search,
 filename/recent-import sorting, metadata badges, and bulk deletion are available.

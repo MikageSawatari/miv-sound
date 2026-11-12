@@ -702,22 +702,33 @@ tiltEq = tiltEq.replace(tiltEqPivotRefresh, `            const pivotFrequencyHel
             }`);
 await writeFile(tiltEqPath, tiltEq, 'utf8');
 
-const pluginManagerPath = path.join(output, 'js', 'plugin-manager.js');
-let pluginManager = await readText(pluginManagerPath);
-const pluginManagerClass = 'export class PluginManager {';
-const pluginAvailability = '    isPluginAvailable(name) {\n';
-const pluginLookup = '        const PluginClass = this.pluginClasses[name];';
-if ([pluginManagerClass, pluginAvailability, pluginLookup].some(anchor => pluginManager.split(anchor).length !== 2)) {
-  throw new Error('Unable to locate plug-in availability and creation for the SoundFont Note Player alias');
-}
-pluginManager = pluginManager.replace(pluginManagerClass, `// Existing states and presets can refer to the instrument by its old name or stable DSP type.
-function resolvePluginName(name) {
+const serializationPath = path.join(output, 'js', 'utils', 'serialization-utils.js');
+let serialization = await readText(serializationPath);
+const applyStateComment = '/**\n * Apply serialized state to a plugin';
+serialization = replaceOnce(serialization, applyStateComment,
+  `// Existing states and presets can refer to the instrument by its old name or stable DSP type.
+export function resolvePluginName(name) {
     return name === 'SFZ Note Player' || name === 'SFZNotePlayerPlugin' ? 'SoundFont Note Player' : name;
 }
 
-${pluginManagerClass}`)
-  .replace(pluginAvailability, `${pluginAvailability}        name = resolvePluginName(name);\n`)
-  .replace(pluginLookup, '        const PluginClass = this.pluginClasses[resolvePluginName(name)];');
+${applyStateComment}`);
+serialization = replaceOnce(serialization, '            plugin.name = state.nm;',
+  '            plugin.name = resolvePluginName(state.nm);');
+serialization = replaceOnce(serialization, '            plugin.name = state.name;',
+  '            plugin.name = resolvePluginName(state.name);');
+await writeFile(serializationPath, serialization, 'utf8');
+
+const pluginManagerPath = path.join(output, 'js', 'plugin-manager.js');
+let pluginManager = await readText(pluginManagerPath);
+pluginManager = replaceOnce(pluginManager, 'export class PluginManager {',
+  `import { resolvePluginName } from './utils/serialization-utils.js';
+
+export class PluginManager {`);
+const pluginAvailability = '    isPluginAvailable(name) {\n';
+pluginManager = replaceOnce(pluginManager, pluginAvailability,
+  `${pluginAvailability}        name = resolvePluginName(name);\n`);
+pluginManager = replaceOnce(pluginManager, '        const PluginClass = this.pluginClasses[name];',
+  '        const PluginClass = this.pluginClasses[resolvePluginName(name)];');
 await writeFile(pluginManagerPath, pluginManager, 'utf8');
 
 const pluginListManagerPath = path.join(output, 'js', 'ui', 'plugin-list-manager.js');

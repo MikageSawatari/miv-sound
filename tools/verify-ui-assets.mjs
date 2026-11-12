@@ -57,6 +57,19 @@ const clipboard = await readFile(
 const history = await readFile(
   path.join(assets, 'js', 'ui', 'pipeline', 'history-manager.js'), 'utf8');
 const pluginList = await readFile(path.join(assets, 'plugins', 'plugins.txt'), 'utf8');
+const serialization = await readFile(path.join(assets, 'js', 'utils', 'serialization-utils.js'), 'utf8');
+const pluginManagerSource = await readFile(path.join(assets, 'js', 'plugin-manager.js'), 'utf8');
+if (serialization.split('export function resolvePluginName(name) {').length !== 2 ||
+    !serialization.includes("return name === 'SFZ Note Player' || name === 'SFZNotePlayerPlugin' ? 'SoundFont Note Player' : name;") ||
+    serialization.split('plugin.name = resolvePluginName(state.nm);').length !== 2 ||
+    serialization.split('plugin.name = resolvePluginName(state.name);').length !== 2 ||
+    /plugin\.name\s*=\s*state\.(?:nm|name)\s*;/.test(serialization) ||
+    !pluginManagerSource.includes("import { resolvePluginName } from './utils/serialization-utils.js';") ||
+    !pluginManagerSource.includes('name = resolvePluginName(name);') ||
+    !pluginManagerSource.includes('this.pluginClasses[resolvePluginName(name)]') ||
+    pluginManagerSource.includes('function resolvePluginName(')) {
+  throw new Error('Creation and short/long state restoration must share the canonical SoundFont Note Player name');
+}
 const pluginListManager = await readFile(path.join(assets, 'js', 'ui', 'plugin-list-manager.js'), 'utf8');
 const soundFontPlayer = await readFile(path.join(assets, 'plugins', 'others', 'soundfont_player.js'), 'utf8');
 if (!pluginListManager.includes("const plugins = availablePlugins.filter(name => name !== 'SoundFont Player');") ||

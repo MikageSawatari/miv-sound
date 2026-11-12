@@ -20,8 +20,9 @@ async function withNativeInputLifecycle({ hidden, inputDeviceId }, run) {
   let manager, powerView, sources;
   try {
     let captures = 0, acquisitions = 0, boundaryCalls = 0, flushed = 0;
-    const errors = [], draws = [[], []], storage = new Map();
+    const errors = [], draws = [[], []], storage = new Map(), hostCalls = [];
     const context = await bootstrap(async serialized => {
+      hostCalls.push(JSON.parse(serialized));
       const { type } = JSON.parse(serialized);
       if (type === 'config/load') return { ok: true, config: { theme: 'graphite', startupView: 'effects' } };
       return { ok: true, dspReady: true, engineSampleRate: 48000, channels: 2 };
@@ -136,12 +137,16 @@ async function withNativeInputLifecycle({ hidden, inputDeviceId }, run) {
     assert.equal(sources.getStatus(), 'ready', 'native visualizer input does not depend on a browser microphone');
     await settle();
     expectHealthy();
-    await run({ window, document, manager, policy, ui, action, fire, settle, expectHealthy, expectDraw,
+    await run({ window, document, manager, policy, ui, action, fire, settle, expectHealthy, expectDraw, hostCalls,
       getFlushed: () => flushed });
   } finally {
     sources?.dispose();
     powerView?.dispose();
-    if (manager) { clearInterval(manager.telemetryTimer); manager.powerPolicyController.dispose(); }
+    if (manager) {
+      clearInterval(manager.telemetryTimer);
+      clearTimeout(manager.latencyServiceTimer);
+      manager.powerPolicyController.dispose();
+    }
     globalThis.window = previous.window;
     globalThis.document = previous.document;
     if (previous.navigator) Object.defineProperty(globalThis, 'navigator', previous.navigator);
@@ -237,6 +242,141 @@ test('legacy SFZ Note Player references instantiate the current instrument under
     assert.equal(getSerializablePluginStateShort(plugin).nm, canonicalName);
   }
   assert.equal(manager.isPluginAvailable('SFZ'), false);
+});
+
+for (const format of ['short', 'long']) {
+  for (const reference of ['SFZ Note Player', 'SFZNotePlayerPlugin']) {
+    test(`${format} state restores ${reference} with the current heading, saved name and help link`, async () => {
+      const { PluginManager } = await assetModule('js/plugin-manager.js');
+      const { PipelineItemBuilder } = await assetModule('js/ui/pipeline/pipeline-item-builder.js');
+      const { applySerializedState, getSerializablePluginStateShort: short, getSerializablePluginStateLong: long } =
+        await assetModule('js/utils/serialization-utils.js');
+      const manager = new PluginManager();
+      const { categories } = manager.parsePluginsDefinition(await assetText('plugins/plugins.txt'));
+      manager.effectCategories = categories;
+      const canonicalName = 'SoundFont Note Player';
+      // Only parameter storage is a double; creation, restoration, serialization,
+      // the category definitions and the help button are the generated modules.
+      manager.pluginClasses[canonicalName] = class SFZNotePlayerPlugin {
+        name = canonicalName; enabled = true; parameters = { pl: 32 };
+        setEnabled(value) { this.enabled = value; }
+        setParameters(values) { Object.assign(this.parameters, values); }
+        getParameters() { return { ...this.parameters, type: this.constructor.name, enabled: this.enabled }; }
+        getSerializableParameters() { return this.getParameters(); }
+      };
+      const saved = format === 'short'
+        ? { nm: reference, en: false, pl: 16, ib: 1, ob: 2, ch: 'Left', _uiCollapsed: true }
+        : { name: reference, enabled: false, parameters: { pl: 16, _uiCollapsed: true },
+          inputBus: 1, outputBus: 2, channel: 'Left' };
+      const original = structuredClone(saved);
+      const plugin = manager.createPlugin(reference, { audioHostActive: false });
+      applySerializedState(plugin, saved);
+      assert.equal(plugin.name, canonicalName);
+      assert.equal(plugin.constructor.name, 'SFZNotePlayerPlugin', 'DSP type remains stable');
+      assert.deepEqual(saved, original, 'restore does not mutate its input');
+      for (const snapshot of [short(plugin), long(plugin)]) {
+        assert.equal(snapshot.nm ?? snapshot.name, canonicalName);
+        assert.equal(snapshot.en ?? snapshot.enabled, false);
+        assert.equal((snapshot.parameters ?? snapshot).pl, 16, 'Max Voices is retained');
+        assert.equal((snapshot.parameters ?? snapshot)._uiCollapsed, true);
+        const reloaded = manager.createPlugin(canonicalName, { audioHostActive: false });
+        applySerializedState(reloaded, snapshot);
+        assert.equal(reloaded.name, canonicalName);
+      }
+      assert.equal(plugin.inputBus, 1);
+      assert.equal(plugin.outputBus, 2);
+      assert.equal(plugin.channel, 'L');
+      assert.equal(Object.entries(categories).find(([, { plugins }]) => plugins.includes(plugin.name))?.[0], 'Others');
+      const previous = { window: globalThis.window, document: globalThis.document };
+      const opened = [];
+      globalThis.window = { open: (...args) => opened.push(args) };
+      globalThis.document = createFakeDocument();
+      try {
+        const button = PipelineItemBuilder.prototype.createHelpButton.call({ pluginManager: manager,
+          pipelineCore: { handlePluginSelection() {} } }, plugin);
+        button.onclick({});
+        assert.deepEqual(opened, [['/plugins/others#soundfont-note-player', '_blank']]);
+      } finally {
+        globalThis.window = previous.window;
+        globalThis.document = previous.document;
+      }
+    });
+  }
+
+  test(`${format} state preserves Section, ordinary effects and other display names`, async () => {
+    const { applySerializedState, getSerializablePluginStateShort: short, getSerializablePluginStateLong: long } =
+      await assetModule('js/utils/serialization-utils.js');
+    for (const name of ['Section', 'Volume', 'My effect name', 'SoundFont Note Player', 'SoundFont Player', 'SFZ']) {
+      const plugin = { name: 'Initial name', parameters: {},
+        setParameters(values) { Object.assign(this.parameters, values); },
+        getSerializableParameters() { return this.parameters; } };
+      applySerializedState(plugin, format === 'short' ? { nm: name, cm: 'My section' }
+        : { name, parameters: { cm: 'My section' } });
+      assert.equal(plugin.name, name);
+      assert.equal(short(plugin).nm, name);
+      assert.equal(long(plugin).name, name);
+      assert.equal(plugin.parameters.cm, 'My section');
+    }
+  });
+}
+
+test('startup canonicalizes both pipelines but only publishes names when native rebuilding is required', async () => {
+  const method = (await assetText('js/app.js')).match(/    async initializeAndBuildPipeline\(\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(method);
+  const { PluginManager } = await assetModule('js/plugin-manager.js');
+  const { applySerializedState } = await assetModule('js/utils/serialization-utils.js');
+  await withNativeInputLifecycle({ hidden: false }, async ({ window, manager, hostCalls }) => {
+    for (const preserveNative of [true, false]) {
+      manager.pipelineA = [];
+      manager.pipelineB = null;
+      manager.preserveReadyNativePipelineDuringStartup = preserveNative;
+      const pluginManager = new PluginManager();
+      pluginManager.nextPluginId = 42;
+      pluginManager.pluginClasses['SoundFont Note Player'] = class SFZNotePlayerPlugin {
+        name = 'SoundFont Note Player'; enabled = true; pl = 32;
+        setEnabled(value) { this.enabled = value; }
+        setParameters(params) { this.pl = params.pl; }
+        getParameters() { return { type: this.constructor.name, enabled: this.enabled, pl: this.pl }; }
+        updateParameters() {
+          return manager.commitPowerTopologyMutation({ type: 'updatePlugin', plugin: {
+            id: this.id, type: this.constructor.name, enabled: this.enabled, parameters: this.getParameters()
+          } });
+        }
+      };
+      const saved = { pipelineA: [{ name: 'SFZ Note Player', enabled: true, parameters: { pl: 16 } }],
+        pipelineB: [{ name: 'SFZNotePlayerPlugin', enabled: true, parameters: { pl: 16 } }], currentPipeline: 'B' };
+      const App = vm.runInNewContext(`(class { ${method} })`, {
+        window, console, applySerializedState,
+        consumeTransientPipelineRestoreRequest: () => false,
+        getCachedStartupConfig: () => ({}),
+        isSuccessfulAudioGraphBuild: result => typeof result !== 'string' || result.length === 0
+      });
+      window.ORIGINAL_PIPELINE_STATE_LOADED = true;
+      const app = Object.assign(new App(), { startupConfig: {}, pluginManager, audioManager: manager,
+        async loadPipelineState() { return saved; }, async restoreDoubleBlindTestFromUrl() {},
+        uiManager: { expandedPlugins: new Set(), parsePipelineState: () => null,
+          updatePipelineUI() {}, updateURL() {}, updatePipelineToggleButton() {} } });
+      window.app = app;
+      hostCalls.length = 0;
+      assert.equal(await app.initializeAndBuildPipeline(), true);
+      manager.nativePort.flushPluginUpdates();
+      for (const pipeline of [manager.pipelineA, manager.pipelineB]) {
+        assert.equal(pipeline[0].name, 'SoundFont Note Player');
+        assert.equal(pipeline[0].pl, 16);
+      }
+      const updates = hostCalls.filter(call => ['pipeline/rebuild', 'pipeline/updatePlugin'].includes(call.type));
+      if (preserveNative) {
+        assert.deepEqual(updates, [], 'a ready native pipeline is preserved; startup sends no corrected name');
+      } else {
+        assert.ok(updates.length > 0);
+        for (const call of updates) {
+          assert.equal(call.type, 'pipeline/rebuild');
+          assert.equal(call.payload.pipeline, 'B');
+          assert.equal(call.payload.plugins[0].name, 'SoundFont Note Player');
+        }
+      }
+    }
+  });
 });
 
 test('Add and search omit SoundFont Player while saved samplers and SoundFont Note Player remain available', async () => {
@@ -1439,6 +1579,23 @@ test('UI asset generation rejects moved fork anchors and missing, renamed or dup
         await readFile(path.join(source, 'presets', 'others', 'karaoke.effetune_preset'), 'utf8'));
     }
     await writeFile(presetFile, originalPreset);
+    const serializationFile = path.join(source, 'js', 'utils', 'serialization-utils.js');
+    const originalSerialization = await readFile(serializationFile, 'utf8');
+    for (const anchor of ['/**\n * Apply serialized state to a plugin',
+      '            plugin.name = state.nm;', '            plugin.name = state.name;']) {
+      const normalized = originalSerialization.replaceAll('\r\n', '\n');
+      assert.equal(normalized.split(anchor).length, 2);
+      for (const [replacement, expectedCount] of [['changed upstream anchor', 0], [anchor + anchor, 2]]) {
+        await writeFile(serializationFile, normalized.replace(anchor, replacement));
+        await assert.rejects(generate(), error => {
+          assert.match(error.message, /Expected exactly one upstream match/);
+          assert.match(error.message, new RegExp(`found ${expectedCount}`));
+          return true;
+        }, 'missing or duplicate restoration anchors must stop generation');
+        await assert.rejects(readFile(path.join(output, '.stamp')), { code: 'ENOENT' });
+      }
+    }
+    await writeFile(serializationFile, originalSerialization);
     // Exercise both a locale with additions and one using English fallbacks.
     for (const locale of ['en', 'fr']) {
       const localePath = path.join(source, 'js', 'locales', `${locale}.json5`);
