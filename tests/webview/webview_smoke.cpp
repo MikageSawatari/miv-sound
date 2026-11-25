@@ -699,8 +699,10 @@ int runTestBody(const int argc, char **argv) {
                        "--non-pumping-owner-child";
   const bool startupOnly = argc == 4 && std::string_view(argv[1]) == "--visualizer-startup-only" &&
       std::string_view(argv[2]) == "--assets";
-  if (argc != 1 && !startupOnly && !nonPumpingOnly) {
-    std::cerr << "Usage: effetune_webview_smoke [--visualizer-startup-only --assets <directory>]\n";
+  const bool hasMeasurement = argc == 3 && std::string_view(argv[1]) == "--distortion-measurement";
+  if (argc != 1 && !startupOnly && !nonPumpingOnly && !hasMeasurement) {
+    std::cerr << "Usage: effetune_webview_smoke [--distortion-measurement <file> | "
+                 "--visualizer-startup-only --assets <directory> | --non-pumping-owner-child]\n";
     return 1;
   }
   // The watchdog runs IN THIS PROCESS, and constructs a WebView immediately.
