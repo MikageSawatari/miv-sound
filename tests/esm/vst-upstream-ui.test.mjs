@@ -1661,7 +1661,7 @@ test('bundled settings persist supported choices and restore rejected edits', as
   } finally { Object.assign(globalThis, previous); }
 });
 
-test('UI asset generation rejects moved fork anchors and missing, renamed or duplicate Effects locale keys', async () => {
+test('UI asset generation rejects missing/duplicate CSP, moved fork anchors and changed Effects locale keys', async () => {
   const repository = fileURLToPath(new URL('../../', import.meta.url));
   const temporaryRoot = path.resolve(process.env.TMPDIR || tmpdir());
   const temporary = await mkdtemp(path.join(temporaryRoot, 'miv-ui-assets-contract-'));
@@ -1683,6 +1683,22 @@ test('UI asset generation rejects moved fork anchors and missing, renamed or dup
     }
     await generate();
     assert.equal(await readFile(path.join(output, '.stamp'), 'utf8'), 'mIV Sound WebView assets\n');
+    const htmlPath = path.join(source, 'effetune.html');
+    const originalHtml = await readFile(htmlPath, 'utf8');
+    const cspTags = [...originalHtml.matchAll(/<meta http-equiv="Content-Security-Policy"[^>]*>/g)];
+    assert.equal(cspTags.length, 1, 'the pinned source has exactly one CSP meta');
+    const csp = cspTags[0][0];
+    for (const [replacement, expectedCount] of [['', 0], [csp + csp, 2]]) {
+      await writeFile(htmlPath, originalHtml.replace(csp, replacement));
+      await assert.rejects(generate(), error => {
+        assert.match(error.message, /Expected exactly one upstream match/);
+        assert.match(error.message, /Content-Security-Policy/);
+        assert.match(error.message, new RegExp(`found ${expectedCount}`));
+        return true;
+      }, 'missing or duplicate CSP meta must stop generation');
+      await assert.rejects(readFile(path.join(output, '.stamp')), { code: 'ENOENT' });
+    }
+    await writeFile(htmlPath, originalHtml);
     const presetFile = path.join(source, 'presets', 'utils', 'bgm.effetune_preset');
     const originalPreset = await readFile(presetFile, 'utf8');
     for (const plugin of [{ name: 'SoundFont Player', parameters: {} },

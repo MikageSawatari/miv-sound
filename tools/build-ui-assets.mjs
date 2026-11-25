@@ -280,13 +280,13 @@ if (!html.includes(upstreamDocumentTitle) || !html.includes(upstreamHeaderTitle)
   throw new Error('Unable to locate the upstream EffeTune branding');
 }
 html = replaceOnce(html, standaloneModulePreloads, '\n');
+html = replaceOnce(html, /<meta http-equiv="Content-Security-Policy"[^>]*>/,
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; connect-src 'self' blob: https://raw.githubusercontent.com/jaakkopasanen/AutoEq/; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' blob:;">`);
 html = replaceOnce(applyProductBranding(html), '(C) Frieve 2025, 2026',
   `(C) Frieve 2025, 2026 · ${upstreamCredit}`)
   .replace(/\s*<link rel="stylesheet" href="css\/effetune-mobile\.css">/g, '')
   .replace('</head>', '    <link rel="stylesheet" href="css/effetune-library.css">\n</head>')
   .replace(/\s*<link rel="manifest" href="manifest\.json">/g, '')
-  .replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/,
-    `<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; connect-src 'self' blob: https://raw.githubusercontent.com/jaakkopasanen/AutoEq/; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' blob:;">`)
   .replace(/\s*<script>\s*\(function\(\) \{\s*var measurementId =[\s\S]*?<\/script>/, '')
   .replace(/\s*<script>\s*\/\/ Apply the Web startup view preference[\s\S]*?<\/script>/, '')
   .replace(/\s*<button class="pipeline-menu-item" id="doubleBlindTestButton"[^>]*>[\s\S]*?<\/button>/, '')
