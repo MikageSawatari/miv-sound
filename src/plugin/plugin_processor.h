@@ -67,6 +67,7 @@ public:
   Steinberg::tresult PLUGIN_API setActive(Steinberg::TBool state) SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API setupProcessing(
       Steinberg::Vst::ProcessSetup &setup) SMTG_OVERRIDE;
+  Steinberg::tresult PLUGIN_API setProcessing(Steinberg::TBool state) SMTG_OVERRIDE;
   Steinberg::tresult PLUGIN_API setBusArrangements(
       Steinberg::Vst::SpeakerArrangement *inputs, Steinberg::int32 numInputs,
       Steinberg::Vst::SpeakerArrangement *outputs, Steinberg::int32 numOutputs) SMTG_OVERRIDE;
@@ -194,7 +195,7 @@ private:
                               std::int64_t nowNanoseconds);
 
   void appendNowPlayingSnapshot(choc::value::Value &result,
-                                std::uint64_t knownRevision);
+                                std::optional<std::uint64_t> knownRevision);
   void publishHostTransport(const Steinberg::Vst::ProcessContext *context,
                             Steinberg::int32 frames) noexcept;
   void publishMidiTelemetry(std::span<const et_midi_event> events,
@@ -579,6 +580,10 @@ private:
   OutputTransition outputTransition_;
   LatestParameterMailbox parameterMailbox_;
   AudioCommandQueue instanceCommands_;
+  // Serializes receipt admission and draining on control threads. Polling
+  // takes only this mutex, so it can drain while processing resources are held.
+  std::mutex soundFontControlResultsMutex_;
+  std::size_t pendingSoundFontControlCount_ = 0;
   std::optional<AudioCommand> pendingDescriptorCommand_;
   AutomationBindingRegistry automationBindings_;
   AutomationParameterBank automationParameters_;
@@ -738,9 +743,14 @@ private:
   static_assert(std::atomic<std::uint64_t>::is_always_lock_free &&
                 std::atomic<std::int64_t>::is_always_lock_free,
                 "Host transport publication must remain lock-free");
+  // Host processing lifecycle, with an odd epoch while stopped. It stays
+  // separate from the audio thread's snapshot so both have a single writer.
+  std::atomic<std::uint64_t> transportProcessingEpoch_{0};
   // The audio thread publishes a fixed-size snapshot; readers retry only a
   // bounded number of times and never hold up processing.
   std::atomic<std::uint64_t> transportSequence_{0};
+  std::atomic<std::uint64_t> transportSnapshotProcessingEpoch_{0};
+  std::atomic<std::uint64_t> transportDiscontinuityRevision_{0};
   std::atomic<std::int64_t> transportProjectTimeSamples_{0};
   std::atomic<double> transportTempo_{0.0};
   std::atomic<double> transportPpq_{0.0};
@@ -750,6 +760,7 @@ private:
   std::atomic<double> transportSampleRate_{0.0};
   std::atomic_bool transportPlaying_{false};
   std::atomic_bool transportAvailable_{false};
+  std::optional<std::int64_t> transportExpectedNextSample_; // Audio thread only.
   double engineFramesProcessed_ = 0.0;
   std::int64_t processedHostFrames_ = 0;
   std::int64_t previousProjectTimeSamples_ = 0;

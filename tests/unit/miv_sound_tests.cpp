@@ -99,10 +99,10 @@ void testIdentity(Plugin &dll, const char *path) {
   VS_FIXEDFILEINFO *version = nullptr;
   UINT bytes = 0;
   expect(VerQueryValueA(resource.data(), "\\", reinterpret_cast<void **>(&version), &bytes) &&
-             bytes == sizeof(*version) && version->dwFileVersionMS == MAKELONG(17, 0) &&
+             bytes == sizeof(*version) && version->dwFileVersionMS == MAKELONG(19, 0) &&
              version->dwFileVersionLS == MAKELONG(1, 0) &&
              version->dwProductVersionMS == version->dwFileVersionMS &&
-             version->dwProductVersionLS == version->dwFileVersionLS, "PE numeric version is 0.17.0.1");
+             version->dwProductVersionLS == version->dwFileVersionLS, "PE numeric version is 0.19.0.1");
 }
 
 void testInvalidDirectories(Plugin &dll, const fs::path &root) {

@@ -4,6 +4,7 @@
 #include "../../external/effetune/dsp/generated/cpp/TubeSimulatorPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/AdaptivePredictionEffectPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/SFZNotePlayerPluginParams.h"
+#include "../../external/effetune/dsp/generated/cpp/SoundFontPlayerPluginParams.h"
 #include "../../external/effetune/dsp/generated/cpp/IRReverbPluginParams.h"
 #include "../../external/effetune/dsp/plugins/others/sfz_note_player/bank.h"
 
@@ -53,6 +54,9 @@ namespace effetune::vst::plugin {
 
 class PluginProcessorTestAccess {
 public:
+  [[nodiscard]] static const auto &midiEvents(const EffeTuneProcessor &processor) {
+    return processor.midiEvents_;
+  }
   [[nodiscard]] static auto soundFontMixerState(const EffeTuneProcessor &processor,
                                                  const std::uint32_t id) {
     return processor.engine_.soundFontMixerState(id);
@@ -3095,6 +3099,39 @@ void testControlOwnedRuntimeImageKeepsProcessedAudio() {
          "terminate the owned runtime-image test");
 }
 
+struct ConcurrentRenderResult {
+  std::uint64_t blocks = 0;
+  bool succeeded = true;
+  bool observedControl = false;
+  bool finishedInTime = false;
+};
+
+template <typename RenderBlock>
+ConcurrentRenderResult renderWhileControlRuns(
+    const std::uint64_t minimumBlocks, const std::uint64_t requiredUpdates,
+    const std::atomic<std::uint64_t> &updates, const std::atomic_bool &accepted,
+    RenderBlock renderBlock) {
+  const auto deadline =
+      effetune::vst::testing::webViewTestDeadlineAfter(std::chrono::seconds(20));
+  ConcurrentRenderResult result;
+  // Count work between completed callbacks. On a single CPU the control
+  // thread may not receive a timeslice during the initial render burst.
+  result.succeeded = renderBlock();
+  ++result.blocks;
+  const auto target = updates.load(std::memory_order_acquire) + requiredUpdates;
+  while (result.succeeded && accepted.load(std::memory_order_acquire)) {
+    const auto updatesBeforeBlock = updates.load(std::memory_order_acquire);
+    result.succeeded = renderBlock();
+    ++result.blocks;
+    if (result.blocks < minimumBlocks) continue;
+    result.observedControl = updatesBeforeBlock >= target;
+    if (result.observedControl || std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::yield();
+  }
+  result.finishedInTime = std::chrono::steady_clock::now() < deadline;
+  return result;
+}
+
 // Dragging a slider during playback reaches the native control service as a
 // stream of parameter images while the transport keeps calling process(). None
 // of that work may cost a block: every block has to reach the engine, complete
@@ -3197,33 +3234,27 @@ void testControlServiceEditsNeverCostAProcessedBlock() {
     }
   });
 
-  waitForWorkerStart(serviceStarted);
-  const auto serviceTicksBefore = serviceTicks.load(std::memory_order_acquire);
-  const auto measurementDeadline =
-      effetune::vst::testing::webViewTestDeadlineAfter(std::chrono::seconds(20));
-  constexpr std::uint64_t minimumBlocks = 1500;
-  std::uint64_t blocks = 0;
   auto wetBlocks = std::uint64_t{0};
-  for (; (blocks < minimumBlocks || serviceTicks.load(std::memory_order_acquire) == serviceTicksBefore) &&
-         std::chrono::steady_clock::now() < measurementDeadline; ++blocks) {
+  waitForWorkerStart(serviceStarted);
+  const auto rendered = renderWhileControlRuns(1500, 1, serviceTicks, published, [&] {
     outputLeft.fill(0.0f);
     outputRight.fill(0.0f);
-    expect(processor->process(data) == kResultOk,
-           "process a block while the control service edits parameters");
+    const auto status = processor->process(data);
     wetBlocks += outputLeft[0] > 1.0f + 1.0e-4f ? 1u : 0u;
-  }
-  const auto serviceProgressed = serviceTicks.load(std::memory_order_acquire) > serviceTicksBefore;
-  const auto measurementFinishedInTime = std::chrono::steady_clock::now() < measurementDeadline;
+    return status == kResultOk;
+  });
   running.store(false, std::memory_order_release);
   control.join();
 
+  const auto blocks = rendered.blocks;
+  expect(blocks >= 1500, "the concurrent measurement completes its minimum blocks");
   const auto after = PluginProcessorTestAccess::processCounters(*processor);
+  expect(rendered.succeeded, "process a block while the control service edits parameters");
   expect(published.load(std::memory_order_acquire),
          "every parameter image reached the mailbox");
-  expect(blocks >= minimumBlocks && measurementFinishedInTime,
-         "the concurrent control measurement finishes its minimum blocks before the deadline");
-  expect(serviceProgressed,
-         "the control service really ran alongside the audio callback");
+  expect(rendered.finishedInTime, "the concurrent measurement finishes before its deadline");
+  expect(rendered.observedControl,
+         "the parameter control service completed a tick between rendered blocks");
   expect(after.batchAttempts - before.batchAttempts == blocks,
          "every block entered the engine instead of falling back to the input");
   expect(after.completedBatches - before.completedBatches == blocks,
@@ -5151,33 +5182,27 @@ void testUiPacedControlServiceKeepsEveryBlockWet() {
     }
   });
 
-  waitForWorkerStart(serviceStarted);
-  const auto serviceTicksBefore = serviceTicks.load(std::memory_order_acquire);
-  const auto measurementDeadline =
-      effetune::vst::testing::webViewTestDeadlineAfter(std::chrono::seconds(20));
-  constexpr std::uint64_t minimumBlocks = 1500;
-  std::uint64_t blocks = 0;
   auto wetBlocks = std::uint64_t{0};
-  for (; (blocks < minimumBlocks || serviceTicks.load(std::memory_order_acquire) == serviceTicksBefore) &&
-         std::chrono::steady_clock::now() < measurementDeadline; ++blocks) {
+  waitForWorkerStart(serviceStarted);
+  const auto rendered = renderWhileControlRuns(1500, 1, serviceTicks, published, [&] {
     outputLeft.fill(0.0f);
     outputRight.fill(0.0f);
-    expect(processor->process(data) == kResultOk,
-           "process a block while the service runs faster than blocks arrive");
+    const auto status = processor->process(data);
     wetBlocks += outputLeft[0] > 1.0f + 1.0e-4f ? 1u : 0u;
-  }
-  const auto serviceProgressed = serviceTicks.load(std::memory_order_acquire) > serviceTicksBefore;
-  const auto measurementFinishedInTime = std::chrono::steady_clock::now() < measurementDeadline;
+    return status == kResultOk;
+  });
   running.store(false, std::memory_order_release);
   control.join();
 
+  const auto blocks = rendered.blocks;
+  expect(blocks >= 1500, "the concurrent measurement completes its minimum blocks");
   const auto after = PluginProcessorTestAccess::processCounters(*processor);
+  expect(rendered.succeeded, "process a block while the service runs faster than blocks arrive");
   expect(published.load(std::memory_order_acquire),
          "every parameter image reached the mailbox");
-  expect(blocks >= minimumBlocks && measurementFinishedInTime,
-         "the concurrent control measurement finishes its minimum blocks before the deadline");
-  expect(serviceProgressed,
-         "the control service really ran alongside the audio callback");
+  expect(rendered.finishedInTime, "the concurrent measurement finishes before its deadline");
+  expect(rendered.observedControl,
+         "the UI-paced control service completed a tick between rendered blocks");
   expect(after.batchAttempts - before.batchAttempts == blocks &&
              after.completedBatches - before.completedBatches == blocks,
          "every block entered and completed inside the engine");
@@ -5820,28 +5845,21 @@ void testDelayBearingEditsDuringPlaybackKeepEveryBlockWet() {
   });
 
   waitForWorkerStart(serviceStarted);
-  const auto serviceTicksBefore = serviceTicks.load(std::memory_order_acquire);
-  const auto measurementDeadline =
-      effetune::vst::testing::webViewTestDeadlineAfter(std::chrono::seconds(20));
-  constexpr std::uint64_t minimumBlocks = 1500;
-  std::uint64_t blocks = 0;
-  for (; (blocks < minimumBlocks || serviceTicks.load(std::memory_order_acquire) == serviceTicksBefore) &&
-         std::chrono::steady_clock::now() < measurementDeadline; ++blocks) {
-    expect(processor->process(data) == kResultOk,
-           "process a block while a delay-bearing parameter is dragged");
-  }
-  const auto serviceProgressed = serviceTicks.load(std::memory_order_acquire) > serviceTicksBefore;
-  const auto measurementFinishedInTime = std::chrono::steady_clock::now() < measurementDeadline;
+  const auto rendered = renderWhileControlRuns(1500, 1, serviceTicks, published, [&] {
+    return processor->process(data) == kResultOk;
+  });
   running.store(false, std::memory_order_release);
   control.join();
 
+  const auto blocks = rendered.blocks;
+  expect(blocks >= 1500, "the concurrent measurement completes its minimum blocks");
   const auto after = PluginProcessorTestAccess::processCounters(*processor);
+  expect(rendered.succeeded, "process a block while a delay-bearing parameter is dragged");
   expect(published.load(std::memory_order_acquire),
          "every delay-bearing image reached the mailbox");
-  expect(blocks >= minimumBlocks && measurementFinishedInTime,
-         "the concurrent control measurement finishes its minimum blocks before the deadline");
-  expect(serviceProgressed,
-         "the control service really ran alongside the audio callback");
+  expect(rendered.finishedInTime, "the concurrent measurement finishes before its deadline");
+  expect(rendered.observedControl,
+         "the delay-bearing control service completed a tick between rendered blocks");
   expect(after.batchAttempts - before.batchAttempts == blocks &&
              after.completedBatches - before.completedBatches == blocks,
          "a delay-bearing drag turns no block into dry audio");
@@ -6749,29 +6767,23 @@ void testTopologyEditsDuringPlaybackRaiseNoDiagnostic() {
     }
   });
 
-  waitForWorkerStart(editorStarted);
-  const auto editsBefore = edits.load(std::memory_order_acquire);
-  const auto measurementDeadline =
-      effetune::vst::testing::webViewTestDeadlineAfter(std::chrono::seconds(20));
-  auto rendered = true;
-  constexpr std::uint64_t minimumBlocks = 3000;
-  std::uint64_t blocks = 0;
-  for (; (blocks < minimumBlocks || edits.load(std::memory_order_acquire) - editsBefore < 3u) &&
-         std::chrono::steady_clock::now() < measurementDeadline; ++blocks) {
-    rendered = rendered && processor->process(rig.data) == kResultOk;
-  }
-  const auto editsDuringMeasurement = edits.load(std::memory_order_acquire) - editsBefore;
-  const auto measurementFinishedInTime = std::chrono::steady_clock::now() < measurementDeadline;
+  // Nothing is asserted while the editor thread runs: an assertion that throws
+  // here would leave it joinable.
+  const auto rendered = renderWhileControlRuns(3000, 3, edits, accepted, [&] {
+    return processor->process(rig.data) == kResultOk;
+  });
   running.store(false, std::memory_order_release);
   editor.join();
   restoreAllocationGuard.run();
   expect(blocks >= minimumBlocks && measurementFinishedInTime,
          "the concurrent topology measurement finishes its minimum blocks before the deadline");
 
-  expect(rendered, "process a block while the pipeline topology is edited");
+  expect(rendered.blocks >= 3000, "the topology measurement completes its minimum blocks");
+  expect(rendered.succeeded, "process a block while the pipeline topology is edited");
   expect(accepted.load(std::memory_order_acquire),
          "every topology edit is accepted");
-  expect(editsDuringMeasurement >= 3u,
+  expect(rendered.finishedInTime, "the concurrent measurement finishes before its deadline");
+  expect(rendered.observedControl,
          "the editor really ran all three topology routes alongside the blocks");
   const auto reported = hostInfo(*processor);
   std::string reportedMessages;
@@ -6983,33 +6995,28 @@ void testDelayBearingEditsWithAStoppedTransportKeepEveryBlockWet() {
     }
   });
 
+  // Nothing is asserted while the control thread runs: an assertion that threw
+  // here would leave it joinable.
   waitForWorkerStart(serviceStarted);
-  const auto serviceTicksBefore = serviceTicks.load(std::memory_order_acquire);
-  const auto measurementDeadline =
-      effetune::vst::testing::webViewTestDeadlineAfter(std::chrono::seconds(20));
-  constexpr std::uint64_t minimumBlocks = 1500;
-  std::uint64_t blocks = 0;
-  auto rendered = true;
-  for (; (blocks < minimumBlocks || serviceTicks.load(std::memory_order_acquire) == serviceTicksBefore) &&
-         std::chrono::steady_clock::now() < measurementDeadline; ++blocks) {
-    rendered = rendered && processor->process(rig.data) == kResultOk;
+  const auto rendered = renderWhileControlRuns(1500, 1, serviceTicks, published, [&] {
+    const auto status = processor->process(rig.data);
     context.projectTimeSamples += rig.data.numSamples;
-  }
-  const auto serviceProgressed = serviceTicks.load(std::memory_order_acquire) > serviceTicksBefore;
-  const auto measurementFinishedInTime = std::chrono::steady_clock::now() < measurementDeadline;
+    return status == kResultOk;
+  });
   running.store(false, std::memory_order_release);
   control.join();
 
+  const auto blocks = rendered.blocks;
+  expect(blocks >= 1500, "the concurrent measurement completes its minimum blocks");
   const auto after = PluginProcessorTestAccess::processCounters(*processor);
-  expect(rendered,
+  expect(rendered.succeeded,
          "process a block while a delay-bearing parameter is dragged with the "
          "transport stopped");
   expect(published.load(std::memory_order_acquire),
          "every delay-bearing image reached the mailbox");
-  expect(blocks >= minimumBlocks && measurementFinishedInTime,
-         "the concurrent control measurement finishes its minimum blocks before the deadline");
-  expect(serviceProgressed,
-         "the control service really ran alongside the audio callback");
+  expect(rendered.finishedInTime, "the concurrent measurement finishes before its deadline");
+  expect(rendered.observedControl,
+         "the stopped-transport control service completed a tick between rendered blocks");
   expect(after.batchAttempts - before.batchAttempts == blocks &&
              after.completedBatches - before.completedBatches == blocks,
          "a drag with the transport stopped and the device running turns no "
@@ -11925,6 +11932,21 @@ void testSoundFontMixerProjectState() {
   effetune::vst::PluginStateDocument project;
   project.pipelineA.plugins.push_back({1u, "SoundFont Player"});
   project.pipelineA.plugins.front().extraJson = choc::json::toString(extras);
+  using Params = effetune::generated::SoundFontPlayerPluginParams;
+  Params params{};
+  params.maxVoices = 256;
+  params.automaticFallback = 1;
+  params.previewMidi = -1;
+  params.respondGm = params.respondGs = params.respondXg = 1;
+  std::array<float, Params::kFloatCount> packed{};
+  std::memcpy(packed.data(), &params, sizeof(params));
+  auto values = choc::value::createEmptyArray();
+  for (const auto value : packed) values.addArrayElement(value);
+  const auto rebuildRequest = std::string{
+      R"({"type":"pipeline/rebuild","payload":{"pipeline":"A","plugins":[)"
+      R"({"id":1,"name":"SoundFont Player","type":"SoundFontPlayerPlugin","enabled":true,)"
+      R"("parameters":{},"wasmParams":)"} + choc::json::toString(values) +
+      R"(,"wasmParamsHash":)" + std::to_string(Params::kHash) + "}]}}";
   const auto load = [&] {
     const auto json = effetune::vst::StateCodec::encode(project);
     ResizableMemoryIBStream stream;
@@ -11933,23 +11955,28 @@ void testSoundFontMixerProjectState() {
     stream.rewind();
     expect(processor->setState(&stream) == kResultOk, "load SoundFont project state");
     (void)processor->handleUiMessage(R"({"type":"host/getInfo","payload":{"startup":true}})");
-    const auto result = choc::json::parse(processor->handleUiMessage(
-        R"({"type":"pipeline/rebuild","payload":{"pipeline":"A","plugins":[)"
-        R"({"id":1,"name":"SoundFont Player","type":"SoundFontPlayerPlugin","enabled":true,)"
-        R"("parameters":{},"wasmParams":[0,64,0,1],"wasmParamsHash":2219444632}]}})"));
+    const auto result = choc::json::parse(processor->handleUiMessage(rebuildRequest));
     expect(result["ok"].getBool(), "accept headless SoundFont replacement");
   };
   load();
   const auto restored = PluginProcessorTestAccess::soundFontMixerState(*processor, 1);
   expect(restored && restored->channels[0].program == 12 && restored->channels[0].volume == 87 &&
              restored->channels[0].bankMsb == 3 && restored->channels[0].selectedBank == 1 &&
-             restored->channels[9].selectedBank == 128,
+             restored->channels[9].selectedBank == 128 && restored->system == ET_MIDI_SYSTEM_GM &&
+             restored->drumParts == (1u << 9),
          "project restoration installs the saved mixer before a bank is loaded");
+  extras.setMember("soundFontMidiSystem", static_cast<int>(ET_MIDI_SYSTEM_XG));
+  extras.setMember("soundFontDrumParts", 3);
+  project.pipelineA.plugins.front().extraJson = choc::json::toString(extras);
+  load();
   ResizableMemoryIBStream saved;
   expect(processor->getState(&saved) == kResultOk, "save mixer while awaiting the bank");
   const auto savedJson = choc::json::parse(std::string_view(
       static_cast<const char *>(saved.getData()), saved.getCursor()));
-  expect(savedJson["pipelineA"][0]["soundFontMixerV1"][0][3].getWithDefault<int>(-1) == 87,
+  const auto savedPlugin = savedJson["pipelineA"][0];
+  expect(savedPlugin["soundFontMixerV1"][0][3].getWithDefault<int>(-1) == 87 &&
+             savedPlugin["soundFontMidiSystem"].getWithDefault<int>(0) == ET_MIDI_SYSTEM_XG &&
+             savedPlugin["soundFontDrumParts"].getWithDefault<int>(0) == 3,
          "saved host state retains the mixer while awaiting the bank");
 
   extras.setMember("soundFontMixerV1", choc::value::createEmptyArray());
@@ -11998,7 +12025,7 @@ void testInstrumentBusAndDefaultPipeline() {
   rig.data.inputs = nullptr;
   for (int32 channel = 0; channel < rig.data.outputs[0].numChannels; ++channel)
     std::fill_n(rig.data.outputs[0].channelBuffers32[channel], rig.data.numSamples, 1.0f);
-  EventList events(1);
+  EventList events(8);
   Event note{};
   note.type = Event::kNoteOnEvent;
   note.sampleOffset = 17;
@@ -12006,6 +12033,25 @@ void testInstrumentBusAndDefaultPipeline() {
   note.noteOn.velocity = 1.0f;
   note.noteOn.noteId = 9;
   expect(events.addEvent(note) == kResultOk, "queue a host note");
+  const auto addSysEx = [&](std::span<const uint8_t> packet, int32 offset) {
+    Event event{};
+    event.type = Event::kDataEvent;
+    event.sampleOffset = offset;
+    event.data = {static_cast<uint32>(packet.size()), DataEvent::kMidiSysEx, packet.data()};
+    expect(events.addEvent(event) == kResultOk, "queue a host SysEx packet");
+  };
+  constexpr uint8_t gm[]{0xf0, 0x7e, 0x7f, 0x09, 1, 0xf7};
+  constexpr uint8_t gs[]{0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0, 0x7f, 0, 0x41, 0xf7};
+  constexpr uint8_t badChecksum[]{0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0, 0x7f, 0, 0, 0xf7};
+  constexpr uint8_t gsPart[]{0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x11, 0x15, 2, 0x18, 0xf7};
+  constexpr uint8_t xg[]{0xf0, 0x43, 0x10, 0x4c, 0, 0, 0x7e, 0, 0xf7};
+  constexpr uint8_t xgPart[]{0xf0, 0x43, 0x10, 0x4c, 8, 3, 7, 1, 0xf7};
+  addSysEx(gm, 0);
+  addSysEx(gs, 2);
+  addSysEx(badChecksum, 3);
+  addSysEx(gsPart, 4);
+  addSysEx(xg, 17);
+  addSysEx(xgPart, 17);
   rig.data.inputEvents = &events;
   ParameterChanges controls(3);
   int32 index = 0;
@@ -12026,6 +12072,15 @@ void testInstrumentBusAndDefaultPipeline() {
   { effetune::allocation_guard::Scope guard; result = processor->process(rig.data); }
   expect(result == kResultOk && rig.data.outputs[0].silenceFlags == 3,
          "an unloaded instrument initializes the audio buffers without allocating");
+  const auto &nativeMidi = PluginProcessorTestAccess::midiEvents(*processor);
+  expect(nativeMidi[0].note_id == ET_MIDI_SYSTEM_GM && nativeMidi[0].flags == ET_MIDI_SYSTEM_RESET &&
+             nativeMidi[2].note_id == ET_MIDI_SYSTEM_GS && nativeMidi[2].flags == ET_MIDI_SYSTEM_RESET &&
+             nativeMidi[3].message == 0x020000 && nativeMidi[3].flags == ET_MIDI_DRUM_MODE &&
+             nativeMidi[4].note_id == ET_MIDI_SYSTEM_XG && nativeMidi[4].flags == ET_MIDI_SYSTEM_RESET &&
+             nativeMidi[5].message == 0x010300 && nativeMidi[5].flags == ET_MIDI_DRUM_MODE &&
+             nativeMidi[6].message == 0x0300b0 && nativeMidi[7].message == 0x0005c0 &&
+             nativeMidi[8].message == 0x7f3c90,
+         "host SysEx normalizes valid resets and part modes before co-timed bank, program and note events");
   const auto telemetry = choc::json::parse(processor->handleUiMessage(R"({"type":"telemetry/read"})"));
   const auto midiEvents = telemetry["midiEvents"];
   const auto hostTransport = telemetry["hostTransport"];

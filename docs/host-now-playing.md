@@ -189,7 +189,7 @@ hidden poll reads a fresh position directly; visibility changes do not change
 `telemetryWasHidden`. Paused lyrics remain visible at a fixed time.
 
 The Visualizer Lyrics item and the built-in Lyric Stage presets use this host
-provider, including the upstream Offset and fade settings. The pinned v0.15.0
+provider, including the upstream Offset and fade settings. The bundled
 Lyric Stage presets (16:9 and 9:16) contain no Counter items and are retained
 unchanged. Counter is available in the add menu and Counter Gallery is retained.
 The Counter provider maps the shared clock's seconds, playing flag, rate and media

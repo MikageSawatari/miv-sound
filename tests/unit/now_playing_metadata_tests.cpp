@@ -1,6 +1,7 @@
 #include "plugin/plugin_processor.h"
 
 #include "pluginterfaces/vst/ivstmessage.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
 #include "public.sdk/source/vst/utility/memoryibstream.h"
 #include "choc/text/choc_JSON.h"
@@ -488,6 +489,124 @@ void testPlaybackExtrapolationBounds() {
   expect(processor->terminate() == kResultOk, "terminate extrapolation boundary processor");
 }
 
+void testSnapshotRevisionOptIn() {
+  auto processor = makeProcessor();
+  auto metadata = makeMessage("EffeTune.NowPlaying");
+  metadata->getAttributes()->setString("title", STR16("Current track"));
+  metadata->getAttributes()->setString("lyricsSidecar", STR16("[00:01.00]Current lyric"));
+  expect(processor->notify(metadata.get()) == kResultOk, "publish the complete host snapshot");
+  for (const auto *route : {"host/getInfo", "telemetry/read"}) {
+    const auto withoutRevision = choc::json::parse(processor->handleUiMessage(
+        "{\"type\":\"" + std::string(route) + "\",\"payload\":{}}"));
+    expect(withoutRevision["ok"].getWithDefault<bool>(false) &&
+               withoutRevision["nowPlayingRevision"].isInt() &&
+               withoutRevision["nowPlaying"].isVoid(),
+           "omitted revision does not request a metadata snapshot");
+    const auto complete = readSnapshot(*processor, route, 0);
+    expect(complete["nowPlaying"]["title"].get<std::string>() == "Current track" &&
+               complete["nowPlaying"]["lyricsSidecar"].get<std::string>() == "[00:01.00]Current lyric",
+           "explicit zero requests both metadata and fork lyrics");
+    const auto unchanged = readSnapshot(*processor, route, revisionOf(complete));
+    expect(unchanged["nowPlaying"].isVoid() && revisionOf(unchanged) == revisionOf(complete),
+           "unchanged revision omits the complete snapshot on both routes");
+  }
+  expect(processor->terminate() == kResultOk, "terminate revision opt-in processor");
+}
+
+void testHostTransportDiscontinuityRevision() {
+  auto processor = makeProcessor();
+  ProcessSetup setup{};
+  setup.processMode = kRealtime;
+  setup.symbolicSampleSize = kSample32;
+  setup.maxSamplesPerBlock = 64;
+  setup.sampleRate = 48000.0;
+  expect(processor->setupProcessing(setup) == kResultOk && processor->setActive(true) == kResultOk &&
+             processor->setProcessing(true) == kResultOk,
+         "prepare and start processing for the host transport test");
+
+  std::array<float, 64> leftIn{}, rightIn{}, leftOut{}, rightOut{};
+  float *inputChannels[] = {leftIn.data(), rightIn.data()};
+  float *outputChannels[] = {leftOut.data(), rightOut.data()};
+  AudioBusBuffers input, output;
+  input.numChannels = output.numChannels = 2;
+  input.channelBuffers32 = inputChannels;
+  output.channelBuffers32 = outputChannels;
+  ProcessContext context{};
+  context.sampleRate = setup.sampleRate;
+  context.state = ProcessContext::kPlaying;
+  ProcessData data;
+  data.numInputs = data.numOutputs = 1;
+  data.inputs = &input;
+  data.outputs = &output;
+  data.processContext = &context;
+  const auto render = [&](const std::int64_t position, const int32 frames) {
+    context.projectTimeSamples = position;
+    data.numSamples = frames;
+    expect(processor->process(data) == kResultOk, "render host transport block");
+  };
+  const auto readTransport = [&](const std::string_view route) {
+    const auto reply = readSnapshot(*processor, route);
+    expect(reply["ok"].getWithDefault<bool>(false), "host transport bridge request succeeds");
+    return choc::value::Value(reply["hostTransport"]);
+  };
+  const auto readRevision = [&](const std::string_view route) {
+    const auto transport = readTransport(route);
+    const auto revision = transport["discontinuityRevision"];
+    expect(revision.isInt(), "host transport carries the discontinuity revision");
+    return revision.getWithDefault<std::int64_t>(0);
+  };
+
+  render(48000, 64);
+  const auto playing = readRevision("host/getInfo");
+  render(48064, 32);
+  render(48096, 64);
+  expect(readRevision("telemetry/read") == playing,
+         "ordinary variable blocks retain the same clock revision");
+  render(50400, 64);
+  render(50464, 32);
+  render(50496, 64);
+  const auto sought = readRevision("telemetry/read");
+  expect(sought == playing + 1, "a short forward seek survives later continuous blocks before the poll");
+
+  context.state = 0;
+  render(50560, 64);
+  context.state = ProcessContext::kPlaying;
+  render(50560, 64);
+  expect(readRevision("host/getInfo") == sought + 2,
+         "pause and resume between polls change the clock revision");
+  data.processContext = nullptr;
+  render(50624, 64);
+  data.processContext = &context;
+  render(50624, 64);
+  expect(readRevision("host/getInfo") == sought + 4,
+         "context loss and recovery between polls change the clock revision");
+  expect(processor->setProcessing(false) == kResultOk, "stop processing without a final callback");
+  const auto stopped = readTransport("telemetry/read");
+  expect(stopped["available"].getWithDefault<bool>(false) &&
+             !stopped["playing"].getWithDefault<bool>(true) &&
+             stopped["projectTimeSamples"].getWithDefault<std::int64_t>(0) == 50624,
+         "the stop freezes the last host position while preserving an available clock");
+  expect(processor->setProcessing(true) == kResultOk, "arm processing again");
+  expect(!readTransport("host/getInfo")["playing"].getWithDefault<bool>(true),
+         "starting processing does not revive the old playing snapshot before a callback");
+  render(50688, 64);
+  const auto resumed = readTransport("host/getInfo");
+  expect(resumed["playing"].getWithDefault<bool>(false) &&
+             resumed["projectTimeSamples"].getWithDefault<std::int64_t>(0) == 50688,
+         "the first fresh callback restores the playing clock");
+
+  const auto resumedRevision = readRevision("host/getInfo");
+  expect(processor->setProcessing(false) == kResultOk && processor->setProcessing(true) == kResultOk,
+         "stop and resume processing entirely between polls");
+  render(50752, 64);
+  render(50816, 64);
+  expect(readRevision("telemetry/read") == resumedRevision + 1,
+         "an unobserved processing stop invalidates the old clock even at a contiguous position");
+  expect(processor->setProcessing(false) == kResultOk && processor->setActive(false) == kResultOk &&
+             processor->terminate() == kResultOk,
+         "deactivate and terminate the host transport test");
+}
+
 } // namespace
 
 int runTestBody() {
@@ -509,6 +628,10 @@ int runTestBody() {
     testHighBitGenerationAndRepeatedNotifications();
     effetune::vst::testing::checkWebViewTestDeadline();
     testPlaybackExtrapolationBounds();
+    effetune::vst::testing::checkWebViewTestDeadline();
+    testSnapshotRevisionOptIn();
+    effetune::vst::testing::checkWebViewTestDeadline();
+    testHostTransportDiscontinuityRevision();
     std::cout << "EffeTune Now Playing metadata tests passed\n";
     return 0;
   } catch (const std::exception &error) {

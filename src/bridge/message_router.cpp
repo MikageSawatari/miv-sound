@@ -181,10 +181,15 @@ void setError(std::string *destination, std::string value) {
   command.type = AudioCommandType::soundFontMidiControl;
   command.logicalId = static_cast<std::uint32_t>(id);
   auto &control = command.soundFontControl;
+  if (!payload["requestId"].isVoid()) {
+    const auto requestId = integerField(payload, "requestId");
+    if (requestId <= 0 || requestId > kMaximumSafeInteger) return false;
+    control.requestId = static_cast<std::uint64_t>(requestId);
+  }
   const auto kind = payload["kind"].getWithDefault<std::string>({});
   if (kind == "metering") {
     const auto enabled = payload["enabled"];
-    if (!enabled.isBool()) return false;
+    if (!enabled.isBool() || control.requestId != 0) return false;
     control.kind = SoundFontControlKind::metering;
     control.value = enabled.getWithDefault<bool>(false) ? 1u : 0u;
     return true;
@@ -486,6 +491,16 @@ void setError(std::string *destination, std::string value) {
   return true;
 }
 
+[[nodiscard]] bool decodeSnapshotRevision(const ValueView revision,
+                                          std::optional<std::uint64_t> &target) {
+  if (revision.isVoid()) return true;
+  if (!revision.isInt()) return false;
+  const auto value = revision.isInt64() ? revision.getInt64() : revision.getInt32();
+  if (value < 0 || value > kMaximumSafeInteger) return false;
+  target = static_cast<std::uint64_t>(value);
+  return true;
+}
+
 void decodeOversampling(const ValueView payload, OversamplingSettings &settings) {
   const auto factor = payload["factor"].getWithDefault<std::int64_t>(1);
   if (factor == 1 || factor == 2 || factor == 4 || factor == 8) {
@@ -521,14 +536,9 @@ bool MessageRouter::decode(const std::string_view json, RoutedUiMessage &message
     RoutedUiMessage decoded;
 
     if (type == "host/getInfo" || type == "telemetry/read") {
-      const auto revision = payload["nowPlayingRevision"];
-      if (!revision.isVoid()) {
-        const auto value = revision.getWithDefault<std::int64_t>(-1);
-        if (!revision.isInt() || value < 0 || value > 9007199254740991ll) {
-          setError(error, "Invalid Now Playing revision");
-          return false;
-        }
-        decoded.nowPlayingRevision = static_cast<std::uint64_t>(value);
+      if (!decodeSnapshotRevision(payload["nowPlayingRevision"], decoded.nowPlayingRevision)) {
+        setError(error, "Invalid Now Playing revision");
+        return false;
       }
     }
 
@@ -673,7 +683,7 @@ bool MessageRouter::decode(const std::string_view json, RoutedUiMessage &message
       if (!nativeSf2.isVoid()) {
         const auto samples = nativeSf2["samples"];
         if (!nativeSf2.isObject() || !samples.isArray() || samples.size() == 0 ||
-            samples.size() > 10000u) {
+            samples.size() > EngineHost::maximumSoundFontSamples()) {
           setError(error, "SoundFont source geometry is invalid");
           return false;
         }

@@ -14,6 +14,91 @@ const assets = path.resolve(process.argv[assetsIndex + 1]);
 const assetText = relative => readFile(path.join(assets, relative), 'utf8');
 const assetModule = relative => import(pathToFileURL(path.join(assets, relative)).href);
 
+test('Headphone EQ downloads only on focus or selection and keeps free text and local files private', async () => {
+  const requests = [], loaded = [];
+  const root = 'https://raw.githubusercontent.com/jaakkopasanen/AutoEq/';
+  const context = { window: {}, FirAssetEqPlugin: class {}, URL, console,
+    document: { createElement: tag => new Element(tag) },
+    fetch: async (...args) => {
+      requests.push(args);
+      return { ok: true, text: async () => String(args[0]).endsWith('INDEX.md')
+        ? '- [Example Headphone](./source/rig/Example%20Headphone) by source on rig'
+        : 'frequency,raw,target\n20,1,0\n20000,2,0' };
+    } };
+  vm.runInNewContext(await assetText('plugins/eq/headphone_eq.js'), context);
+  const Headphone = context.window.HeadphoneEQPlugin;
+  const plugin = Object.assign(Object.create(Headphone.prototype), {
+    id: 1, _measurementLoad: 0, _withProgress: (_message, operation) => operation(),
+    _setStatus() {}, _renderStatus() {},
+    _loadText(...args) { loaded.push(args); return true; }
+  });
+  const [search, list] = plugin._createSearch();
+  assert.equal(requests.length, 0, 'adding the effect does not request the index');
+  assert.equal(search.placeholder, 'Search headphones or paste an AutoEQ link');
+  await search.dispatch('focus');
+  await Headphone._loadAutoEqIndex();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, [[root + 'master/results/INDEX.md']], 'no options, body or custom headers');
+  await search.dispatch('focus');
+  assert.equal(requests.length, 1, 'the index is cached per page');
+  search.value = 'private typed text / local-file.flac';
+  await search.dispatch('input'); await search.dispatch('change');
+  assert.equal(requests.length, 1, 'free text filtering is local');
+  search.value = list.children[0].value;
+  await search.dispatch('change');
+  assert.deepEqual(requests[1], [root + 'master/results/source/rig/Example%20Headphone/Example%20Headphone.csv']);
+  assert.equal(search.value, '');
+  search.value = 'https://github.com/jaakkopasanen/AutoEq/blob/master/results/example.csv';
+  await search.dispatch('change');
+  assert.deepEqual(requests[2], [root + 'master/results/example.csv']);
+  for (const url of ['https://github.com/other/repo/blob/main/data.csv',
+    'https://raw.githubusercontent.com/other/repo/main/data.csv', 'https://example.com/data.csv']) {
+    search.value = url; await search.dispatch('change');
+  }
+  assert.equal(requests.length, 3, 'other repositories and origins do not reach fetch');
+  plugin._loadFile({ name: 'private-local-name.csv', text: async () => 'private measurement' }, 'measurement');
+  assert.equal(requests.length, 3, 'local file contents and names are not uploaded');
+  assert.equal(loaded.length, 3, 'two downloaded CSVs and one local file reach the parser');
+});
+
+test('WebView CSP is exact and verification rejects widening', async () => {
+  const htmlPath = path.join(assets, 'effetune.html');
+  const html = await readFile(htmlPath, 'utf8');
+  const expected = "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; connect-src 'self' blob: https://raw.githubusercontent.com/jaakkopasanen/AutoEq/; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' blob:;";
+  assert.deepEqual([...html.matchAll(/<meta http-equiv="Content-Security-Policy" content="([^"]*)">/g)].map(m => m[1]), [expected]);
+  const verifier = new URL('../../tools/verify-ui-assets.mjs', import.meta.url);
+  const previousArguments = process.argv;
+  process.argv = [process.execPath, fileURLToPath(verifier), '--assets', assets];
+  try {
+    let revision = 0;
+    for (const replacement of ['https://raw.githubusercontent.com/', 'https:', '*',
+      'https://raw.githubusercontent.com/jaakkopasanen/AutoEq/ https://example.com/']) {
+      await writeFile(htmlPath, html.replace('https://raw.githubusercontent.com/jaakkopasanen/AutoEq/', replacement));
+      await assert.rejects(import(`${verifier.href}?cspContract=${++revision}`), /Unexpected WebView Content-Security-Policy/);
+    }
+  } finally { await writeFile(htmlPath, html); process.argv = previousArguments; }
+});
+
+test('VST startup and update actions cannot prefetch browser DSP or start web updates', async () => {
+  const app = await assetText('js/app.js');
+  assert.doesNotMatch(app, /this\.audioManager\.prefetchDspModule\(|const midiPreference =|const midiOutputKey =/);
+  const context = await bootstrap(async () => ({ ok: true }));
+  assert.equal(context.window.webUpdateManager, undefined);
+  const { registerServiceWorker } = await assetModule('js/app-bootstrap.js');
+  // ElectronIntegration derives isElectron from the VST bootstrap's electronAPI.
+  const integrationSource = await assetText('js/electron-integration.js');
+  assert.ok(integrationSource.includes('this.isElectron = window.electronAPI !== undefined || isElectronUA;'));
+  context.window.electronIntegration = { isElectron: context.window.electronAPI !== undefined };
+  context.window.navigator = { serviceWorker: { register() { assert.fail('VST must not register a service worker'); } } };
+  registerServiceWorker(context.window);
+  assert.equal(context.window.webUpdateManager, undefined);
+  vm.runInNewContext('optionalUpdate = () => window.webUpdateManager?.onApplicationReady?.();', context);
+  assert.equal(await context.optionalUpdate(), undefined);
+  await context.window.electronAPI.forceCheckForUpdates();
+  assert.doesNotMatch(await assetText('js/startup.js'), /app-bootstrap|registerServiceWorker/);
+  assert.doesNotMatch(await assetText('js/visualizer/visualizer-view.js'), /browser-media-info|getBrowserMediaInfo|getVisualizerLyrics|getHostDisplaySeconds/);
+});
+
 async function withNativeInputLifecycle({ hidden, inputDeviceId }, run) {
   const previous = { window: globalThis.window, document: globalThis.document,
     navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator') };
@@ -50,11 +135,11 @@ async function withNativeInputLifecycle({ hidden, inputDeviceId }, run) {
     manager = new AudioManager();
     clearInterval(manager.telemetryTimer);
     const io = manager.ioManager;
-    const acquire = io.beginReacquireAudioInput, boundary = io._getUserMediaWithTimeout;
+    const acquire = io.beginReacquireAudioInput, boundary = io._acquireStreamWithTimeout;
     // Observation only: execute the original methods if reached. Do not replace
     // any controller, gesture, lifecycle, decision, or reconciliation method.
     io.beginReacquireAudioInput = (...args) => { acquisitions++; return acquire.apply(io, args); };
-    io._getUserMediaWithTimeout = (...args) => { boundaryCalls++; return boundary.apply(io, args); };
+    io._acquireStreamWithTimeout = (...args) => { boundaryCalls++; return boundary.apply(io, args); };
     const { NO_AUDIO_INPUT_DEVICE_ID } = await assetModule('js/audio/audio-device-constants.js');
     const expectNoInput = () => {
       const input = io.getInputSnapshot();
@@ -402,13 +487,18 @@ test('Add and search omit SoundFont Player while saved samplers and SoundFont No
     };
     const manager = new PluginManager();
     const { pluginDefinitions } = manager.parsePluginsDefinition(await assetText('plugins/plugins.txt'));
-    for (const name of ['SoundFont Player', 'SoundFont Note Player']) assert.ok(pluginDefinitions.has(name));
-    let samplerConstructions = 0;
+    for (const name of ['SoundFont Player', 'SoundFont Note Player', 'Distortion Correction']) assert.ok(pluginDefinitions.has(name));
+    let samplerConstructions = 0, distortionConstructions = 0;
     manager.pluginClasses = {
       'SoundFont Player': class SoundFontPlayerPlugin {
         name = 'SoundFont Player'; enabled = true;
         constructor() { samplerConstructions++; }
         getParameters() { return { type: this.constructor.name, sf: 'a'.repeat(24) }; }
+      },
+      'Distortion Correction': class SpeakerDistortionCorrectionPlugin {
+        name = 'Distortion Correction'; enabled = true;
+        constructor() { distortionConstructions++; }
+        getParameters() { return { type: this.constructor.name, ms: 'saved-measurement' }; }
       },
       'SoundFont Note Player': class SFZNotePlayerPlugin {
         name = 'SoundFont Note Player'; cleanup() {}
@@ -425,6 +515,7 @@ test('Add and search omit SoundFont Player while saved samplers and SoundFont No
     };
     PluginListManager.prototype.initPluginList.call(view);
     assert.equal(samplerConstructions, 0, 'Add does not construct the MIDI-only sampler');
+    assert.equal(distortionConstructions, 0, 'Add does not construct hidden Distortion Correction');
     assert.deepEqual(pluginList.querySelectorAll('.plugin-item').map(item => item.childNodes[0].textContent),
       ['SoundFont Note Player']);
     const search = { pluginList, pluginListManager: view };
@@ -432,6 +523,15 @@ test('Add and search omit SoundFont Player while saved samplers and SoundFont No
     assert.equal(pluginList.querySelector('#effectCount').textContent, '0 effects found');
     SearchManager.prototype.filterPlugins.call(search, 'SoundFont Note Player');
     assert.equal(pluginList.querySelector('#effectCount').textContent, '1 effects found');
+    SearchManager.prototype.filterPlugins.call(search, 'Distortion Correction');
+    assert.equal(pluginList.querySelector('#effectCount').textContent, '0 effects found');
+    assert.equal(manager.isPluginAvailable('Distortion Correction'), true);
+    assert.equal(manager.createPlugin('Distortion Correction', { audioHostActive: false }).getParameters().ms,
+      'saved-measurement', 'saved Distortion Correction remains loadable');
+    for (const name of ['Live Audio Send', 'Live Audio Receive']) {
+      assert.equal(pluginDefinitions.has(name), false);
+      assert.equal(manager.isPluginAvailable(name), false);
+    }
     assert.equal(manager.isPluginAvailable('SoundFont Player'), true);
     const restored = manager.createPlugin('SoundFont Player', { audioHostActive: false });
     assert.equal(restored.constructor.name, 'SoundFontPlayerPlugin');
@@ -1090,6 +1190,23 @@ test('VST config loads supported startup views and normal PCM quality without lo
   }
 });
 
+test('deferred VST startup opens MIDI controllers but ignores standalone audio device preferences', async () => {
+  const source = await assetText('js/app.js');
+  const deferredStartup = source.match(/    runDeferredStartupTasks\(\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(deferredStartup);
+  const window = { audioPreferences: { midiInputDeviceKey: 'input', midiOutputDeviceKey: 'output' } };
+  const App = vm.runInNewContext(`(class { ${deferredStartup} })`, { window, isAndroidHost: () => false });
+  const calls = [];
+  const app = Object.assign(new App(), {
+    startupConfig: { midiController: { mappings: [{}] } },
+    async ensureMidiControllerManager() { calls.push('controller'); },
+    async applyMidiInputPreference() { calls.push('input'); },
+    async applyMidiOutputPreference() { calls.push('output'); }
+  });
+  app.runDeferredStartupTasks();
+  assert.deepEqual(calls, ['controller']);
+});
+
 test('Visualizer startup preference opens once without changing host pipeline state', async () => {
   const source = await assetText('js/app.js');
   const methods = ['applyStartupViewPreference', 'openConfiguredStartupView'].map(name => {
@@ -1358,6 +1475,7 @@ test('startup navigation waits for native readiness and settles before revealing
       clearInterval(audioManager.telemetryTimer);
       Object.assign(audioManager, { pipelineA, pipelineB, currentPipeline: 'B',
         pipelineProcessor: { setPipeline() {}, setMasterBypass() {} },
+        prefetchDspModule() { assert.fail('startup must not prefetch browser DSP'); },
         applyNativeBypass() {}, applyHostAutomationDeltas() {}
       });
       const sources = new VisualizerSources(audioManager);
@@ -1568,7 +1686,9 @@ test('UI asset generation rejects moved fork anchors and missing, renamed or dup
     const presetFile = path.join(source, 'presets', 'utils', 'bgm.effetune_preset');
     const originalPreset = await readFile(presetFile, 'utf8');
     for (const plugin of [{ name: 'SoundFont Player', parameters: {} },
-      { name: 'Sampler', parameters: { type: 'SoundFontPlayerPlugin' } }]) {
+      { name: 'Sampler', parameters: { type: 'SoundFontPlayerPlugin' } },
+      { name: 'Distortion Correction', parameters: {} },
+      { name: 'Saved speaker', parameters: { type: 'SpeakerDistortionCorrectionPlugin' } }]) {
       const preset = JSON.parse(originalPreset);
       preset.pipeline.push(plugin);
       await writeFile(presetFile, JSON.stringify(preset));
@@ -1995,8 +2115,10 @@ test('bundled tour teaches mImageViewer playback, persists first run and support
   context.document.createElement = tag => Object.assign(new Element(tag), {
     style: {}, getBoundingClientRect: () => ({ width: 300, height: 200 })
   });
+  const targetRect = { left: 24, top: 48, bottom: 80, width: 100, height: 32 };
   const targets = new Map(TOUR_STEPS.filter(step => step.target).map(step => [step.target,
-    Object.assign(new Element('button'), { scrollIntoView() {}, getClientRects: () => [] })]));
+    Object.assign(new Element('button'), { scrollIntoView() {},
+      getClientRects: () => [targetRect], getBoundingClientRect: () => targetRect })]));
   context.document.querySelector = selector => targets.get(selector);
   const locale = vm.runInNewContext(`(${await assetText('js/locales/en.json5')})`);
   const saved = [];
@@ -2122,6 +2244,69 @@ class Element {
 
 const flatten = node => [node, ...node.children.flatMap(flatten)];
 const byClass = (node, name) => flatten(node).find(item => item.classList.contains(name));
+
+test('effect counts follow the current language when listing, searching, and clearing search', async () => {
+  const { PluginListManager } = await assetModule('js/ui/plugin-list-manager.js');
+  const { SearchManager } = await assetModule('js/ui/plugin-list/search-manager.js');
+  class PluginListElement extends Element {
+    style = {};
+    dataset = {};
+    get childNodes() { return this.children; }
+    querySelectorAll(selector) {
+      return this.children.flatMap(flatten).filter(item => selector.startsWith('.')
+        ? item.classList.contains(selector.slice(1))
+        : selector.startsWith('#') ? item.id === selector.slice(1) : item.tagName === selector.toUpperCase());
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+  }
+  const makeElement = tag => new PluginListElement(tag);
+  const document = { createElement: makeElement,
+    createTextNode: text => Object.assign(makeElement('text'), { textContent: text }) };
+  const pluginList = makeElement('div');
+  const list = Object.assign(Object.create(PluginListManager.prototype), {
+    pluginManager: {
+      effectCategories: { Test: { plugins: ['Gain', 'Delay'] } },
+      pluginClasses: Object.fromEntries(['Gain', 'Delay'].map(name => [name,
+        class { name = name; cleanup() {} }]))
+    },
+    pluginList,
+    collapseManager: { collapsedCategories: {}, updateCategoryVisibility() {} },
+    createPluginItem(plugin) {
+      const item = makeElement('div');
+      item.className = 'plugin-item';
+      item.appendChild(document.createTextNode(plugin.name));
+      return item;
+    }
+  });
+  const search = Object.assign(Object.create(SearchManager.prototype), { pluginList, pluginListManager: list });
+  const window = {};
+  const previous = { document: globalThis.document, window: globalThis.window };
+  const count = () => pluginList.querySelector('#effectCount').textContent;
+  try {
+    Object.assign(globalThis, { document, window });
+    list.initPluginList();
+    assert.equal(count(), '2 effects available');
+    search.filterPlugins('Gain');
+    assert.equal(count(), '1 effects found');
+
+    for (const [language, available, found] of [
+      ['ja', '2種類のエフェクトが利用可能', '1種類のエフェクトが見つかりました'],
+      ['fr', '2 effets disponibles', '1 effets trouvés']
+    ]) {
+      const locale = vm.runInNewContext(`(${await assetText(`js/locales/${language}.json5`)})`);
+      window.uiManager = { t: (key, { count }) => locale[key]?.replace('{count}', count) || key };
+      list.initPluginList();
+      assert.equal(count(), available);
+      search.filterPlugins('Gain');
+      assert.equal(count(), found);
+      search.filterPlugins('');
+      assert.equal(count(), available);
+    }
+  } finally {
+    Object.assign(globalThis, previous);
+  }
+});
+
 const until = async predicate => {
   const deadline = Date.now() + 5000;
   while (!predicate()) {

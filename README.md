@@ -1,9 +1,9 @@
 # mIV Sound
 
 mIV Sound is a modified version of [EffeTune Mixwright](https://github.com/Frieve-A/effetune-mixwright)
-by Frieve, based on upstream **v0.17.0** (`60c7629`), for audio adjustment in
-[mImageViewer](https://mikage.to/mimageviewer/). Display version: **0.17.0-miv.1**;
-numeric build version: **0.17.0.1**. Please direct inquiries about this version
+by Frieve, based on upstream **v0.19.0** (`855ca5a`), for audio adjustment in
+[mImageViewer](https://mikage.to/mimageviewer/). Display version: **0.19.0-miv.1**;
+numeric build version: **0.19.0.1**. Please direct inquiries about this version
 to mImageViewer.
 
 This repository is the [mIV Sound fork](https://github.com/MikageSawatari/miv-sound)
@@ -15,8 +15,14 @@ This version has its own product name, VST3 class IDs and musical-note icons.
 Its factory registers exactly one audio-effect class, using the existing mIV
 Sound ID. The upstream Instrument class is not registered in this fork.
 SoundFont Player is hidden from the add-effect list and system presets because
-mImageViewer supplies no MIDI; saved pipelines still load it, and SoundFont Note
-Player remains available.
+mImageViewer supplies no MIDI. Distortion Correction is also hidden because the
+measurement page and microphone capture are not shipped. Saved pipelines still
+load these effects, and SoundFont Note Player remains available.
+Headphone EQ remains available, including downloads from the official AutoEQ
+repository. Its search field downloads the catalog on first focus and a measurement
+when a model or AutoEQ link is selected. Search text, local files and audio are not
+uploaded. Other repositories require downloading a file and using Load Measurement.
+Live Audio Send and Receive are excluded from the effect catalog.
 Settings, presets, SFZ references and WebView2 data live under the absolute
 `MIV_SOUND_DATA_DIR` supplied by mImageViewer (`plugin/` and `webview/`). A missing,
 empty or relative value fails initialization. On Windows, a defined
@@ -246,20 +252,29 @@ note ranges, Mixwright reuses their note analysis where routing and timing allow
 Changing the input, note range or an intervening audio effect restores independent
 SFZ analysis.
 
-## Room EQ Measurements
+## Measurement-Based Correction
 
 Electron and VST WebViews intentionally keep separate browser-storage profiles and origins.
-To reuse a measurement, export it as JSON from EffeTune, open Room EQ in EffeTune Mixwright,
-and choose **Import...** beside the measurement list. The imported copy receives a new local
-identifier and remains available to other Room EQ instances in the same VST WebView profile.
-Select an imported measurement and choose **Delete** to remove that local copy and its stored
-impulse responses after confirmation. Room EQ instances that reference the selected copy switch
-to **No measurement** and aligned bypass before the local data is removed.
+To reuse a measurement, export the original, uncorrected measurement as JSON from EffeTune,
+open Room EQ in EffeTune Mixwright, and choose **Import...** beside the measurement list.
+The imported copy receives a new local identifier and stays available in the same VST WebView
+profile. Select it and choose **Delete** to remove the local copy and its stored impulse responses
+after confirmation. Effects that reference the deleted copy in the current A/B pipelines clear
+the selection and return to bypass.
 
 Enable **Include impulse responses in measurement JSON exports** before exporting when Room EQ's
 phase-correction mode needs impulse-response data. Minimum- and linear-phase magnitude correction
 can use exports without impulse responses. Import is limited to explicitly selected JSON files of
 at most 128 MB.
+
+**Distortion Correction** is hidden from mIV Sound's add-effect choices. A saved instance
+can import a speaker model exported as JSON from the desktop app using **Import...**.
+Without the referenced measurement in the local profile, it reports that the measurement
+is unavailable and leaves correction off. Measurement and recheck require the desktop app.
+
+For **Headphone EQ**, search the official AutoEQ catalog, paste an official AutoEQ link, or use
+**Load Measurement** and **Load Target** to open CSV or text files. To use a measurement from
+another site, download the file first and open it with **Load Measurement**.
 
 ## Headless Processing
 

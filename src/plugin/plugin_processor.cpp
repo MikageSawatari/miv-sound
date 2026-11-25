@@ -81,6 +81,44 @@ void traceRestartComponent(IComponentHandler &handler, const int32 flags,
   }
 }
 
+// Normalize the complete GM/GS/XG packets understood by the upstream MIDI ABI.
+[[nodiscard]] bool translateSystemExclusive(const DataEvent &data, et_midi_event &result) noexcept {
+  const auto *b = data.bytes;
+  if (data.type != DataEvent::kMidiSysEx || !b ||
+      (data.size != 6 && data.size != 9 && data.size != 11) ||
+      b[0] != 0xf0 || b[data.size - 1] != 0xf7 ||
+      std::any_of(b + 1, b + data.size - 1, [](auto byte) { return byte >= 128; }))
+    return false;
+  const auto reset = [&](uint32 system) {
+    result.flags = ET_MIDI_SYSTEM_RESET;
+    result.note_id = system;
+    return true;
+  };
+  const auto partMode = [&](uint32 channel, uint32 mode) {
+    result.flags = ET_MIDI_DRUM_MODE;
+    result.message = (channel << 8u) | (mode << 16u);
+    return true;
+  };
+  if (data.size == 6 && b[1] == 0x7e && b[3] == 9 && (b[4] == 1 || b[4] == 3))
+    return reset(ET_MIDI_SYSTEM_GM);
+  if (b[2] < 0x10 || b[2] > 0x1f) return false;
+  if (data.size == 9 && b[1] == 0x43 && b[3] == 0x4c) {
+    if (b[4] == 0 && b[5] == 0 && b[6] == 0x7e && b[7] == 0)
+      return reset(ET_MIDI_SYSTEM_XG);
+    if (b[4] == 8 && b[5] < 16 && b[6] == 7 && b[7] <= 3)
+      return partMode(b[5], b[7]);
+  }
+  if (data.size == 11 && b[1] == 0x41 && b[3] == 0x42 && b[4] == 0x12 && b[5] == 0x40 &&
+      ((b[5] + b[6] + b[7] + b[8] + b[9]) & 127) == 0) {
+    if (b[6] == 0 && b[7] == 0x7f && b[8] == 0) return reset(ET_MIDI_SYSTEM_GS);
+    if (b[6] >= 0x10 && b[6] <= 0x1f && b[7] == 0x15 && b[8] <= 2) {
+      const auto part = b[6] & 15u;
+      return partMode(part == 0 ? 9u : part <= 9 ? part - 1u : part, b[8]);
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] bool translateMidiEvent(const Event &event, et_midi_event &result) noexcept {
   uint32 status = 0;
   int16 channel = 0;
@@ -88,6 +126,10 @@ void traceRestartComponent(IComponentHandler &handler, const int32 flags,
   float value = 0.0f;
   int32 noteId = -1;
   switch (event.type) {
+  case Event::kDataEvent:
+    result = {};
+    result.offset_frames = static_cast<uint32>(event.sampleOffset);
+    return translateSystemExclusive(event.data, result);
   case Event::kNoteOnEvent:
     status = 0x90;
     channel = event.noteOn.channel;
@@ -122,7 +164,7 @@ void traceRestartComponent(IComponentHandler &handler, const int32 flags,
   return true;
 }
 [[nodiscard]] bool midiEventOrder(const et_midi_event &a, const et_midi_event &b) noexcept {
-  return std::tie(a.offset_frames, a.flags) < std::tie(b.offset_frames, b.flags);
+  return std::tie(a.offset_frames, a.render_frame_low) < std::tie(b.offset_frames, b.render_frame_low);
 }
 
 [[nodiscard]] bool hasChannelPointers(const AudioBusBuffers &bus) noexcept {
@@ -476,6 +518,24 @@ std::map<std::uint32_t, SoundFontMixerState> decodeSoundFontMixerStates(
                 static_cast<std::uint8_t>(number);
         }
       }
+      const auto system = extra["soundFontMidiSystem"];
+      const auto parts = extra["soundFontDrumParts"];
+      if (system.isVoid() && parts.isVoid()) {
+        // Legacy rows encoded the rhythm part as selected bank 128.
+        mixer.drumParts = 0;
+        for (std::size_t channel = 0; channel < mixer.channels.size(); ++channel)
+          if (mixer.channels[channel].selectedBank == 128u)
+            mixer.drumParts |= static_cast<std::uint16_t>(1u << channel);
+      } else {
+        const auto systemId = system.getWithDefault<std::int64_t>(-1);
+        const auto mask = parts.getWithDefault<std::int64_t>(-1);
+        valid = valid && system.isInt() && systemId >= ET_MIDI_SYSTEM_GM &&
+                systemId <= ET_MIDI_SYSTEM_XG && parts.isInt() && mask >= 0 && mask <= 0xffff;
+        if (valid) {
+          mixer.system = static_cast<std::uint8_t>(systemId);
+          mixer.drumParts = static_cast<std::uint16_t>(mask);
+        }
+      }
       if (valid) states.emplace(plugin.id, mixer);
     }
   }
@@ -497,6 +557,8 @@ void captureSoundFontMixerStates(PluginStateDocument &document, const EngineHost
         channels.addArrayElement(std::move(row));
       }
       extra.setMember(kSoundFontMixerStateKey, std::move(channels));
+      extra.setMember("soundFontMidiSystem", static_cast<std::int32_t>(mixer->system));
+      extra.setMember("soundFontDrumParts", static_cast<std::int32_t>(mixer->drumParts));
       plugin.extraJson = choc::json::toString(extra);
     }
   }
@@ -821,10 +883,10 @@ tresult PLUGIN_API EffeTuneProcessor::notify(IMessage *message) {
 }
 
 void EffeTuneProcessor::appendNowPlayingSnapshot(
-    choc::value::Value &result, const std::uint64_t knownRevision) {
+    choc::value::Value &result, const std::optional<std::uint64_t> knownRevision) {
   std::scoped_lock metadataLock(nowPlayingMutex_);
   result.addMember("nowPlayingRevision", static_cast<std::int64_t>(nowPlayingRevision_));
-  if (knownRevision == nowPlayingRevision_) {
+  if (!knownRevision || *knownRevision == nowPlayingRevision_) {
     return;
   }
   if (nowPlaying_.title.empty() && nowPlaying_.album.empty() &&
@@ -2865,6 +2927,15 @@ tresult PLUGIN_API EffeTuneProcessor::setupProcessing(ProcessSetup &setup) {
   return SingleComponentEffect::setupProcessing(setup);
 }
 
+tresult PLUGIN_API EffeTuneProcessor::setProcessing(const TBool state) {
+  const auto epoch = transportProcessingEpoch_.load();
+  const auto stopping = state == 0;
+  if (stopping != ((epoch & 1u) != 0)) {
+    transportProcessingEpoch_.store(epoch + 1u);
+  }
+  return kResultOk;
+}
+
 tresult PLUGIN_API EffeTuneProcessor::setBusArrangements(SpeakerArrangement *inputs,
                                                          const int32 numInputs,
                                                          SpeakerArrangement *outputs,
@@ -2952,12 +3023,30 @@ void EffeTuneProcessor::restoreDryFromScratch(AudioBusBuffers &output, const int
 }
 
 void EffeTuneProcessor::publishHostTransport(const ProcessContext *context, const int32 frames) noexcept {
+  const auto processingEpoch = transportProcessingEpoch_.load();
+  if ((processingEpoch & 1u) != 0) return;
   transportSequence_.fetch_add(1);
   const auto available = context != nullptr && std::isfinite(context->sampleRate) &&
                          context->sampleRate > 0.0;
-  transportProjectTimeSamples_.store(available ? context->projectTimeSamples : 0);
-  transportSampleRate_.store(available ? context->sampleRate : 0.0);
-  transportPlaying_.store(available && (context->state & ProcessContext::kPlaying) != 0);
+  const auto samples = available ? context->projectTimeSamples : 0;
+  const auto sampleRate = available ? context->sampleRate : 0.0;
+  const auto playing = available && (context->state & ProcessContext::kPlaying) != 0;
+  // Keep the edge visible even when several more audio blocks pass before a poll.
+  if (processingEpoch != transportSnapshotProcessingEpoch_.load(std::memory_order_relaxed) ||
+      sampleRate != transportSampleRate_.load(std::memory_order_relaxed) ||
+      playing != transportPlaying_.load(std::memory_order_relaxed) ||
+      (playing && transportExpectedNextSample_ != samples)) {
+    transportDiscontinuityRevision_.fetch_add(1);
+  }
+  const auto blockFrames = std::max<int32>(frames, 0);
+  if (samples <= std::numeric_limits<std::int64_t>::max() - blockFrames) {
+    transportExpectedNextSample_ = samples + blockFrames;
+  } else {
+    transportExpectedNextSample_.reset();
+  }
+  transportProjectTimeSamples_.store(samples);
+  transportSampleRate_.store(sampleRate);
+  transportPlaying_.store(playing);
   const auto validTempo = available && (context->state & ProcessContext::kTempoValid) != 0 &&
                           std::isfinite(context->tempo) && context->tempo > 0.0;
   const auto validPpq = available && (context->state & ProcessContext::kProjectTimeMusicValid) != 0 &&
@@ -2975,6 +3064,7 @@ void EffeTuneProcessor::publishHostTransport(const ProcessContext *context, cons
   transportNumerator_.store(validSignature ? context->timeSigNumerator : 0);
   transportDenominator_.store(validSignature ? context->timeSigDenominator : 0);
   transportAvailable_.store(available);
+  transportSnapshotProcessingEpoch_.store(processingEpoch);
   transportSequence_.fetch_add(1);
 }
 
@@ -2983,12 +3073,14 @@ void EffeTuneProcessor::appendHostTransport(choc::value::Value &result) const {
   bool available = false, playing = false;
   bool captured = false;
   std::int64_t samples = 0;
+  std::uint64_t discontinuityRevision = 0;
   double sampleRate = 0.0;
   double tempo = 0.0, ppq = 0.0, barStart = 0.0;
   int32 numerator = 0, denominator = 0;
   for (int attempt = 0; attempt < 3; ++attempt) {
     const auto sequence = transportSequence_.load();
     if ((sequence & 1u) != 0) continue;
+    discontinuityRevision = transportDiscontinuityRevision_.load();
     samples = transportProjectTimeSamples_.load();
     sampleRate = transportSampleRate_.load();
     playing = transportPlaying_.load();
@@ -2998,6 +3090,9 @@ void EffeTuneProcessor::appendHostTransport(choc::value::Value &result) const {
     barStart = transportBarStart_.load();
     numerator = transportNumerator_.load();
     denominator = transportDenominator_.load();
+    // A host may stop callbacks altogether. Keep the last position but wait
+    // for a snapshot from the current processing epoch before playing again.
+    playing = playing && transportSnapshotProcessingEpoch_.load() == transportProcessingEpoch_.load();
     if (sequence == transportSequence_.load()) {
       available = valid;
       captured = true;
@@ -3008,6 +3103,7 @@ void EffeTuneProcessor::appendHostTransport(choc::value::Value &result) const {
   // open editor retains its last coherent position until the next poll.
   if (!captured) return;
   transport.addMember("available", available);
+  transport.addMember("discontinuityRevision", static_cast<std::int64_t>(discontinuityRevision));
   transport.addMember("projectTimeSamples", available ? samples : std::int64_t{0});
   transport.addMember("sampleRate", available ? sampleRate : 0.0);
   transport.addMember("playing", available && playing);
@@ -3032,6 +3128,8 @@ void EffeTuneProcessor::publishMidiTelemetry(std::span<const et_midi_event> even
   auto lost = dropped;
   const auto firstFrame = midiPosition_.load(std::memory_order_relaxed);
   for (const auto &event : events) {
+    // This telemetry stream carries short channel messages for the Visualizer.
+    if (event.flags == ET_MIDI_SYSTEM_RESET || event.flags == ET_MIDI_DRUM_MODE) continue;
     const auto time = firstFrame + static_cast<double>(event.offset_frames) / sampleRate;
     if (!midiTelemetry_.push({generation, time, event.message})) {
       ++lost;
@@ -3227,7 +3325,10 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
       if (data.inputEvents->getEvent(index, event) == kResultOk && event.busIndex == 0 &&
           event.sampleOffset >= 0 && event.sampleOffset < data.numSamples &&
           translateMidiEvent(event, translated)) {
-        translated.flags = 2u * static_cast<uint32>(midiEvents_.size()) + static_cast<uint32>(index);
+        // Host input has no absolute render clock. Temporarily use its low word
+        // to order setup packets, mapped CCs, programs and notes at one offset.
+        const auto order = translated.flags ? 0u : 3u;
+        translated.render_frame_low = order * static_cast<uint32>(midiEvents_.size()) + static_cast<uint32>(index);
         midiEvents_[midiCount++] = translated;
       }
     }
@@ -3237,10 +3338,9 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
   const auto appendMidiControl = [&](const uint32 offset, const uint32 message) noexcept {
     // At one offset, bank and other controllers must precede patch selection,
     // and both must precede a note starting there.
-    const auto programOrder = (message & 0xf0u) == 0xc0u ? midiEvents_.size() : 0u;
-    midiEvents_[midiCount] = {offset, message, 0u,
-                             static_cast<uint32>(programOrder + midiCount - firstControl),
-                             0u, 0u};
+    const auto order = (message & 0xf0u) == 0xc0u ? 2u : 1u;
+    midiEvents_[midiCount] = {offset, message, 0u, 0u,
+                             static_cast<uint32>(order * midiEvents_.size() + midiCount - firstControl), 0u};
     ++midiCount;
   };
   if (!flushOnly && pendingMidiFlush_) {
@@ -3647,7 +3747,7 @@ tresult PLUGIN_API EffeTuneProcessor::process(ProcessData &data) {
            midiEvents_[nextMidiEvent].offset_frames < slice.hostOffset + slice.hostFrames) {
       auto &event = midiEvents_[nextMidiEvent++];
       event.offset_frames = (event.offset_frames - slice.hostOffset) * oversamplingFactor;
-      event.flags = 0;
+      event.render_frame_low = 0;
     }
     et_host_transport transport{};
     if (const auto *context = data.processContext; context != nullptr) {
@@ -4651,11 +4751,43 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
         uiPageGeneration_.load(std::memory_order_acquire) != requestPageGeneration) {
       return bridgeResult(false, "The pipeline changed. Try the MIDI control again.");
     }
-    return instanceCommands_.push(message.audioCommand)
-               ? bridgeResult(true)
-               : bridgeResult(false, "The MIDI control could not be queued. Try again.");
+    auto &control = message.audioCommand.soundFontControl;
+    if (control.requestId == 0) {
+      return instanceCommands_.push(message.audioCommand)
+                 ? bridgeResult(true)
+                 : bridgeResult(false, "The MIDI control could not be queued. Try again.");
+    }
+    control.pageGeneration = requestPageGeneration;
+    control.targetRevision = engine_.soundFontControlTargetRevision(message.audioCommand.logicalId);
+    if (control.targetRevision == 0)
+      return bridgeResult(false, "The SoundFont is no longer ready. Try the control again.");
+
+    std::scoped_lock results(soundFontControlResultsMutex_);
+    if (pendingSoundFontControlCount_ == EngineHost::kMaxPendingSoundFontControls ||
+        !instanceCommands_.push(message.audioCommand))
+      return bridgeResult(false, "The MIDI control could not be queued. Try again.");
+    ++pendingSoundFontControlCount_;
+    return bridgeResult(true);
   }
   drainAutomationValues();
+
+  const auto appendSoundFontControlResults = [&](choc::value::Value &result) {
+    std::scoped_lock lock(soundFontControlResultsMutex_);
+    if (requestPageGeneration != uiPageGeneration_.load(std::memory_order_acquire) ||
+        pendingSoundFontControlCount_ == 0) return;
+    auto results = choc::value::createEmptyArray();
+    SoundFontControlResult applied;
+    while (engine_.popSoundFontControlResult(applied)) {
+      --pendingSoundFontControlCount_;
+      if (applied.pageGeneration != requestPageGeneration) continue;
+      auto entry = choc::value::createObject({});
+      entry.addMember("requestId", static_cast<std::int64_t>(applied.requestId));
+      if (applied.appliedFrame)
+        entry.addMember("appliedFrame", static_cast<std::int64_t>(*applied.appliedFrame));
+      results.addArrayElement(std::move(entry));
+    }
+    if (results.size() != 0) result.addMember("soundFontControlResults", std::move(results));
+  };
 
   const auto pauseBulkRequestBeforeCommitForTesting = [&] {
 #if defined(EFFETUNE_PROCESSOR_TEST_HOOKS)
@@ -4737,7 +4869,10 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     result.addMember("ok", true);
     result.addMember("sampleRate", context.sampleRate);
     appendHostTransport(result);
-    if (message.includeMidiTelemetry) appendMidiTelemetry(result);
+    if (message.includeMidiTelemetry) {
+      appendMidiTelemetry(result);
+      appendSoundFontControlResults(result);
+    }
     result.addMember("engineSampleRate", context.engineSampleRate);
     result.addMember("maxEngineFrames",
                      static_cast<std::int64_t>(maxHostFrames_.load(std::memory_order_acquire)) *
@@ -4835,9 +4970,10 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     const auto context = readHostContext();
     std::uint32_t droppedFrames = 0;
     std::map<std::uint32_t, std::uint64_t> pipelineSources;
+    std::optional<std::uint64_t> mixerEndFrame;
     const auto pipelineBytes = engine_.readTelemetry(
         std::span<std::uint8_t>(telemetryScratch_).first(EngineHost::kDefaultTelemetryBytes), droppedFrames,
-        &pipelineSources);
+        &pipelineSources, &mixerEndFrame);
     std::uint32_t analyzerDropped = 0;
     std::map<std::uint32_t, std::uint64_t> analyzerSources;
     const auto analyzerBytes = outputAnalyzers_.readTelemetry(
@@ -4851,8 +4987,10 @@ std::string EffeTuneProcessor::handleUiMessage(const std::string_view request) {
     result.addMember("ok", true);
     result.addMember("bytes", static_cast<std::int64_t>(bytes));
     result.addMember("droppedFrames", static_cast<std::int64_t>(droppedFrames));
+    if (mixerEndFrame) result.addMember("mixerEndFrame", static_cast<std::int64_t>(*mixerEndFrame));
     appendHostTransport(result);
     appendMidiTelemetry(result);
+    appendSoundFontControlResults(result);
     auto telemetrySources = choc::value::createObject({});
     for (const auto &[tap, source] : pipelineSources) {
       auto identity = choc::value::createObject({});

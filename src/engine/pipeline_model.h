@@ -100,7 +100,7 @@ struct AutomationState {
 
 struct PluginStateDocument {
   std::uint32_t formatVersion = 1;
-  std::string appVersion = "0.17.0-miv.1";
+  std::string appVersion = "0.19.0-miv.1";
   PipelineState pipelineA;
   PipelineState pipelineB;
   bool pipelineBInitialized = false;

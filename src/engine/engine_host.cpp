@@ -49,10 +49,13 @@ struct EngineHost::PreparedAssetUpdate::Storage {
 struct EngineHost::SoundFontMixerProjection {
   std::atomic<std::uint64_t> sequence{0};
   std::array<std::atomic<std::uint64_t>, 16> rows{};
+  std::atomic<std::uint32_t> systemAndParts{0};
 
   void publish(const SoundFontMixerState &state) noexcept {
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     sequence.fetch_add(1u, std::memory_order_acq_rel);
+    systemAndParts.store((std::uint32_t{state.drumParts} << 8u) | state.system,
+                         std::memory_order_release);
     for (std::size_t index = 0; index < rows.size(); ++index) {
       const auto &row = state.channels[index];
       const std::array values{row.bankMsb, row.bankLsb, row.program, row.volume,
@@ -84,6 +87,9 @@ struct EngineHost::SoundFontMixerProjection {
 private:
   [[nodiscard]] SoundFontMixerState readRows() const noexcept {
     SoundFontMixerState result;
+    const auto settings = systemAndParts.load(std::memory_order_acquire);
+    result.system = static_cast<std::uint8_t>(settings & 0xffu);
+    result.drumParts = static_cast<std::uint16_t>(settings >> 8u);
     for (std::size_t index = 0; index < rows.size(); ++index) {
       const auto packed = rows[index].load(std::memory_order_acquire);
       const auto field = [packed](unsigned bit) {
@@ -105,6 +111,7 @@ struct EngineHost::TelemetryStorage {
     std::array<std::uint8_t, kDefaultTelemetryBytes> bytes{};
     std::uint32_t byteCount = 0;
     std::uint32_t droppedFrames = 0;
+    std::optional<std::uint64_t> mixerEndFrame;
   };
   static constexpr std::size_t kSlotCount = 4;
   std::array<Slot, kSlotCount> slots{};
@@ -1355,6 +1362,21 @@ std::optional<SoundFontMixerState> EngineHost::soundFontMixerState(
   return found == soundFontMixers_.end() ? std::nullopt : found->second->read();
 }
 
+std::size_t EngineHost::maximumSoundFontSamples() noexcept {
+  return effetune::plugins::others::sfz::SamplePageCache::kMaxSamples;
+}
+
+std::uint64_t EngineHost::soundFontControlTargetRevision(const std::uint32_t logicalId) const {
+  std::scoped_lock lock(engineMutex_);
+  const auto instance = instances_.find(logicalId);
+  const auto bank = assets_.find(static_cast<std::uint64_t>(logicalId) << 32u);
+  if (instance == instances_.end() || !instance->second.soundFont ||
+      instance->second.contextuallyBypassed || bank == assets_.end() ||
+      (bank->second.state.load(std::memory_order_acquire) & 0xffu) != ET_ASSET_STATE_ACTIVE)
+    return 0;
+  return bank->second.requestRevision.load(std::memory_order_acquire);
+}
+
 void EngineHost::replaceSoundFontMixerStates(
     const std::map<std::uint32_t, SoundFontMixerState> &states) {
   std::map<std::uint32_t, std::unique_ptr<SoundFontMixerProjection>> replacement;
@@ -1418,11 +1440,18 @@ bool EngineHost::applyCommandUnlocked(const AudioCommand &command,
 }
 
 bool EngineHost::applySoundFontControlUnlocked(const AudioCommand &command) noexcept {
+  const auto &control = command.soundFontControl;
   const auto found = instances_.find(command.logicalId);
   if (found == instances_.end() || !found->second.soundFont || found->second.contextuallyBypassed)
-    return true;
+    return control.requestId == 0;
   const auto instance = found->second.instance;
-  const auto &control = command.soundFontControl;
+  if (control.requestId != 0) {
+    const auto bank = assets_.find(static_cast<std::uint64_t>(command.logicalId) << 32u);
+    if (bank == assets_.end() || control.targetRevision == 0 ||
+        bank->second.requestRevision.load(std::memory_order_acquire) != control.targetRevision ||
+        (engine_->instanceAssetState(instance, 0) & 0xffu) != ET_ASSET_STATE_ACTIVE)
+      return false;
+  }
   switch (control.kind) {
   case SoundFontControlKind::metering:
     return engine_->setInstanceMidiMetering(instance, control.value) == ET_OK;
@@ -1437,9 +1466,9 @@ bool EngineHost::applySoundFontControlUnlocked(const AudioCommand &command) noex
     for (std::uint32_t index = 0; index < control.messageCount; ++index)
       edits[index].message = control.messages[index];
     // A bank can be cleared or exchanged after the UI queued this edit.
-    (void)engine_->setInstanceMidiEvents(instance, edits.data(), control.messageCount,
+    const auto status = engine_->setInstanceMidiEvents(instance, edits.data(), control.messageCount,
         engine_->instanceMidiGeneration(instance), ET_MIDI_CONTROL_ONLY);
-    return true;
+    return control.requestId == 0 || status == ET_OK;
   }
   }
   return false;
@@ -1458,18 +1487,28 @@ void EngineHost::restoreSoundFontMixerUnlocked(InstanceEntry &entry) noexcept {
   if (engine_->setInstanceMidiEvents(entry.instance, nullptr, 0u, generation, ET_MIDI_RETIME) != ET_OK)
     return;
 
-  std::array<et_midi_event, 16u * 10u> events{};
+  std::array<et_midi_event, 1u + 16u * 11u> events{};
   std::uint32_t count = 0;
+  events[count++] = {0u, 0u, state->system, ET_MIDI_SYSTEM_RESET, 0u, 0u};
+  const bool xg = state->system == ET_MIDI_SYSTEM_XG;
   for (std::uint32_t channel = 0; channel < state->channels.size(); ++channel) {
     const auto &row = state->channels[channel];
-    const auto percussion = row.selectedBank == 128u;
-    events[count++] = {0u, (channel << 8u) | (percussion ? 0x10000u : 0u), 0u,
+    const bool drumPart = ((state->drumParts >> channel) & 1u) != 0;
+    events[count++] = {0u, (channel << 8u) | (drumPart ? 0x10000u : 0u), 0u,
                        ET_MIDI_DRUM_MODE, 0u, 0u};
     const auto cc = [&](const std::uint32_t controller, const std::uint32_t value) {
       events[count++] = {0u, 0xb0u | channel | (controller << 8u) | (value << 16u), 0u,
                          ET_MIDI_HYDRATE_CHANNEL_ONLY, 0u, 0u};
     };
-    cc(0, percussion ? row.bankMsb : row.selectedBank);
+    if (xg) {
+      // An XG bank can select percussion even on a melodic part. Replaying
+      // it as a permanent drum part would prevent a later melodic patch.
+      const bool drumBank = row.selectedBank == 128u;
+      cc(0, drumBank && (!drumPart || row.bankMsb >= 126u) ? 127u : 0u);
+      cc(32, drumBank ? row.bankLsb : row.selectedBank);
+    } else {
+      cc(0, drumPart ? row.bankMsb : row.selectedBank);
+    }
     events[count++] = {0u, 0xc0u | channel | (std::uint32_t{row.program} << 8u), 0u,
                        ET_MIDI_HYDRATE_CHANNEL_ONLY, 0u, 0u};
     // Pending Bank Select can differ from the bank that the program selected.
@@ -1481,8 +1520,9 @@ void EngineHost::restoreSoundFontMixerUnlocked(InstanceEntry &entry) noexcept {
     cc(91, row.reverb);
     cc(93, row.chorus);
   }
-  (void)engine_->setInstanceMidiEvents(entry.instance, events.data(), count, generation,
-                                       ET_MIDI_HYDRATE_CHANNEL_STATE);
+  if (engine_->setInstanceMidiEvents(entry.instance, events.data(), count, generation,
+                                    ET_MIDI_HYDRATE_CHANNEL_STATE) == ET_OK)
+    entry.drumParts = state->drumParts;
 }
 
 void EngineHost::resetSoundFontInputUnlocked(InstanceEntry &entry) noexcept {
@@ -1519,6 +1559,16 @@ void EngineHost::stageMidiUnlocked(const std::span<const et_midi_event> events,
             generation == 0u ? static_cast<std::uint32_t>(ET_MIDI_RETIME) : 0u) != ET_OK) {
       recordProcessFailure(ProcessError::midiEventsRejected);
       continue;
+    }
+    // Telemetry exposes effective percussion, which includes XG Bank Select.
+    // Remember the independent SysEx part designation for project restoration.
+    for (const auto &event : events) {
+      if (event.flags == ET_MIDI_SYSTEM_RESET) entry->drumParts = 1u << 9u;
+      if (event.flags == ET_MIDI_DRUM_MODE) {
+        const auto bit = 1u << ((event.message >> 8u) & 15u);
+        entry->drumParts = static_cast<std::uint16_t>(
+            (event.message >> 16u) ? entry->drumParts | bit : entry->drumParts & ~bit);
+      }
     }
     if (engine_->setInstanceMidiClock(instance, engine_->instanceMidiClock(instance),
                                      attached, ET_MIDI_CLOCK_RUNNING) == ET_OK)
@@ -1712,6 +1762,7 @@ bool EngineHost::ProcessBatch::processChunk(const float *const *input, float *co
                 sizeof(float) * frameCount);
   }
   host_->processedFrames_ += frameCount;
+  host_->mixerProcessedFrames_ += frameCount;
   return true;
 }
 
@@ -1767,6 +1818,15 @@ bool EngineHost::beginProcessBatch(
   batch.failed_ = false;
 
   const auto apply = [this, &batch](const AudioCommand &command) noexcept {
+    if (command.type == AudioCommandType::soundFontMidiControl &&
+        command.soundFontControl.requestId != 0) {
+      const auto &control = command.soundFontControl;
+      SoundFontControlResult result{control.requestId, control.pageGeneration, std::nullopt};
+      if (applySoundFontControlUnlocked(command)) result.appliedFrame = mixerProcessedFrames_;
+      // The bridge reserves result capacity before enqueueing tracked controls.
+      (void)soundFontControlResults_.push(result);
+      return;
+    }
     if (applyCommandUnlocked(command, &batch.pipelinePlanDirty_)) {
       batch.latencyDirty_ = true;
     } else {
@@ -2082,18 +2142,20 @@ bool EngineHost::refreshLatencyUnlocked(bool *instanceLatencyChanged) noexcept {
   return previous != pipelineLatency;
 }
 
-void EngineHost::updateSoundFontMixerTelemetryUnlocked(
+bool EngineHost::updateSoundFontMixerTelemetryUnlocked(
     const std::span<const std::uint8_t> bytes) noexcept {
-  if (soundFontMixerTaps_.empty()) return;
+  if (soundFontMixerTaps_.empty()) return false;
+  auto hasMixerFrame = false;
   for (std::size_t offset = 0; bytes.size() - offset >= 16u;) {
     const auto *header = bytes.data() + offset;
     const auto size = readUint16(header + 12u);
     const auto frameBytes = (16u + size + 3u) & ~3u;
     if (frameBytes > bytes.size() - offset) break;
     offset += frameBytes;
-    if (readUint16(header) != 35u || readUint16(header + 2u) != 2u || size != 584u) continue;
+    if (readUint16(header) != 35u || readUint16(header + 2u) != 3u || size != 588u) continue;
     const auto found = soundFontMixerTaps_.find(readUint32(header + 4u));
     if (found == soundFontMixerTaps_.end()) continue;
+    hasMixerFrame = true;
     const auto &entry = *found->second;
     // An unloaded player emits default-looking rows. Keep a saved mixer
     // available for the bank that has yet to load.
@@ -2101,17 +2163,26 @@ void EngineHost::updateSoundFontMixerTelemetryUnlocked(
         (engine_->instanceAssetState(entry.instance, 0) & 0xffu) != ET_ASSET_STATE_ACTIVE)
       continue;
     SoundFontMixerState mixer;
+    mixer.system = header[16u + 584u];
+    mixer.drumParts = 0;
     for (std::size_t channel = 0; channel < mixer.channels.size(); ++channel) {
       const auto *row = header + 16u + 8u + 32u * channel;
       const auto bank = readUint16(row);
       const auto resolved = bank <= 128u && row[2] <= 127u;
+      const bool percussion = (row[8] & 4u) != 0;
+      if (percussion) mixer.drumParts |= static_cast<std::uint16_t>(1u << channel);
       mixer.channels[channel] = {row[14], row[15], resolved ? row[2] : row[9],
                                  row[3], row[4], row[5], row[6], row[7],
                                  static_cast<std::uint8_t>(
-                                     resolved ? bank : channel == 9u ? 128u : row[14])};
+                                     percussion ? 128u : resolved ? bank :
+                                     row[mixer.system == ET_MIDI_SYSTEM_XG ? 15 : 14])};
     }
+    // GM/GS report the part designation directly. XG can also reach the drum
+    // bank with CC0, without changing the part's designation.
+    if (mixer.system == ET_MIDI_SYSTEM_XG) mixer.drumParts &= entry.drumParts;
     entry.soundFontMixer->publish(mixer);
   }
+  return hasMixerFrame;
 }
 
 void EngineHost::drainTelemetryUnlocked() noexcept {
@@ -2122,7 +2193,7 @@ void EngineHost::drainTelemetryUnlocked() noexcept {
     const auto bytes = engine_->readTelemetry(
         telemetry_->discard.data(), static_cast<std::uint32_t>(telemetry_->discard.size()),
         &dropped);
-    updateSoundFontMixerTelemetryUnlocked(std::span(telemetry_->discard).first(bytes));
+    (void)updateSoundFontMixerTelemetryUnlocked(std::span(telemetry_->discard).first(bytes));
     addDroppedFrames(telemetry_->producerDroppedFrames,
                      static_cast<std::uint64_t>(dropped) +
                          countTelemetryFrames(telemetry_->discard.data(), bytes));
@@ -2132,7 +2203,9 @@ void EngineHost::drainTelemetryUnlocked() noexcept {
   slot.byteCount = engine_->readTelemetry(slot.bytes.data(),
                                           static_cast<std::uint32_t>(slot.bytes.size()), &dropped);
   slot.droppedFrames = dropped;
-  updateSoundFontMixerTelemetryUnlocked(std::span(slot.bytes).first(slot.byteCount));
+  slot.mixerEndFrame.reset();
+  if (updateSoundFontMixerTelemetryUnlocked(std::span(slot.bytes).first(slot.byteCount)))
+    slot.mixerEndFrame = mixerProcessedFrames_;
   if (slot.byteCount != 0 || dropped != 0) {
     telemetry_->write.store(next, std::memory_order_release);
   }
@@ -2140,9 +2213,11 @@ void EngineHost::drainTelemetryUnlocked() noexcept {
 
 std::uint32_t EngineHost::readTelemetry(const std::span<std::uint8_t> destination,
                                         std::uint32_t &droppedFrames,
-                                        std::map<std::uint32_t, std::uint64_t> *sources) {
+                                        std::map<std::uint32_t, std::uint64_t> *sources,
+                                        std::optional<std::uint64_t> *mixerEndFrame) {
   std::scoped_lock lock(engineMutex_);
   if (sources) *sources = telemetrySources_;
+  if (mixerEndFrame) mixerEndFrame->reset();
   const auto read = telemetry_->read.load(std::memory_order_relaxed);
   const auto write = telemetry_->write.load(std::memory_order_acquire);
   if (read == write || destination.empty()) {
@@ -2162,6 +2237,10 @@ std::uint32_t EngineHost::readTelemetry(const std::span<std::uint8_t> destinatio
     std::memcpy(destination.data() + bytes, slot.bytes.data(), slot.byteCount);
     bytes += slot.byteCount;
     dropped += slot.droppedFrames;
+    // The bridge combines slots. Stamp them with the oldest mixer snapshot's
+    // boundary so a queued pre-edit snapshot cannot settle a new edit.
+    if (mixerEndFrame && !*mixerEndFrame && slot.mixerEndFrame)
+      *mixerEndFrame = slot.mixerEndFrame;
     index = (index + 1u) % TelemetryStorage::kSlotCount;
   }
   droppedFrames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
